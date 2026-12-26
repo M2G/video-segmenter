@@ -21,6 +21,7 @@ FROM debian:bookworm-slim AS release
 RUN apt-get update && apt-get install -y \
     bash \
     ffmpeg \
+    inotify-tools \
     libavcodec59 \
     libavformat59 \
     libavutil57 \

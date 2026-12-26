@@ -21,6 +21,7 @@ SEGMENTER="${SEGMENTER:-$SCRIPT_DIR/usr/local/bin/video_segmenter}"
 SEGMENT_DURATION="${SEGMENT_DURATION:-10}"
 MAX_SEGMENTS="${MAX_SEGMENTS:-0}"
 EXTENSION="${EXTENSION:-.ts}"
+POLL_INTERVAL="${POLL_INTERVAL:-30}"
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
@@ -186,12 +187,38 @@ process_all_videos() {
     fi
 }
 
+has_pending_videos() {
+    shopt -s nocaseglob nullglob
+    local files=("$WATCH_DIR"/*.mp4)
+    shopt -u nocaseglob nullglob
+    [ ${#files[@]} -gt 0 ]
+}
+
 watch_mode() {
     log "Mode surveillance activé (Ctrl+C pour arrêter)"
 
+    if ! command -v inotifywait >/dev/null 2>&1; then
+        log "inotifywait absent : sondage toutes les ${POLL_INTERVAL}s"
+        while true; do
+            process_all_videos
+            sleep "$POLL_INTERVAL"
+        done
+    fi
+
+    log "Surveillance par inotify (filet de sécurité : ${POLL_INTERVAL}s)"
     while true; do
         process_all_videos
-        sleep 30
+
+        # Un fichier arrivé pendant le traitement n'a déclenché aucun événement :
+        # on le traite tout de suite, sans attendre
+        if has_pending_videos; then
+            sleep 1
+            continue
+        fi
+
+        # Se réveille dès qu'un fichier est terminé d'écrire (close_write)
+        # ou renommé dans le dossier (moved_to). Le timeout rattrape un événement manqué.
+        inotifywait -q -t "$POLL_INTERVAL" -e close_write -e moved_to "$WATCH_DIR" >/dev/null 2>&1
     done
 }
 
@@ -245,7 +272,7 @@ OPTIONS:
 ENVIRONMENT VARIABLES:
   WATCH_DIR, OUTPUT_DIR, PROCESSING_DIR, DONE_DIR, ERROR_DIR
   LOG_FILE, LOCK_FILE, SEGMENTER
-  SEGMENT_DURATION, MAX_SEGMENTS, EXTENSION
+  SEGMENT_DURATION, MAX_SEGMENTS, EXTENSION, POLL_INTERVAL
 
 EXEMPLES:
   $0                    # Traite une fois
