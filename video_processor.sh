@@ -23,6 +23,10 @@ MAX_SEGMENTS="${MAX_SEGMENTS:-0}"
 EXTENSION="${EXTENSION:-.ts}"
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
 
+# Nettoyage automatique en mode watch : durée de conservation (jours) et fréquence (secondes)
+RETENTION_DAYS="${RETENTION_DAYS:-7}"
+CLEANUP_INTERVAL="${CLEANUP_INTERVAL:-3600}"
+
 # Nom du fichier que inotify vient d'annoncer comme complet (voir watch_mode).
 # Il est alors traité sans le contrôle de stabilité de 2 s.
 READY_FILE=""
@@ -243,6 +247,7 @@ watch_mode() {
     if ! command -v inotifywait >/dev/null 2>&1; then
         log "inotifywait absent : sondage toutes les ${POLL_INTERVAL}s"
         while true; do
+            cleanup_if_due
             process_all_videos
             sleep "$POLL_INTERVAL"
         done
@@ -250,6 +255,7 @@ watch_mode() {
 
     log "Surveillance par inotify (filet de sécurité : ${POLL_INTERVAL}s)"
     while true; do
+        cleanup_if_due
         process_all_videos
         READY_FILE=""
 
@@ -277,13 +283,36 @@ watch_mode() {
 }
 
 cleanup_old_files() {
-    local days=${1:-7}
+    local days=${1:-$RETENTION_DAYS}
+
+    case "$days" in
+        ''|*[!0-9]*) error "Durée de conservation invalide: '$days'"; return 1 ;;
+    esac
+
     log "Nettoyage des fichiers de plus de $days jours..."
 
-    find "$DONE_DIR" -name "*.mp4" -mtime +$days -delete 2>/dev/null
-    find "$ERROR_DIR" -name "*.mp4" -mtime +$days -delete 2>/dev/null
+    find "$DONE_DIR" -name "*.mp4" -mtime +"$days" -delete 2>/dev/null
+    find "$ERROR_DIR" -name "*.mp4" -mtime +"$days" -delete 2>/dev/null
+
+    # Dossiers de segments (un par vidéo) non modifiés depuis plus de N jours.
+    # Un dossier en cours d'écriture a une date récente : il n'est jamais touché.
+    if [ -n "$OUTPUT_DIR" ] && [ "$OUTPUT_DIR" != "/" ] && [ -d "$OUTPUT_DIR" ]; then
+        local removed
+        removed=$(find "$OUTPUT_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +"$days" \
+            -print -exec rm -rf {} + 2>/dev/null | wc -l)
+        log "Segments supprimés: $(echo "$removed" | tr -d ' ') dossier(s)"
+    fi
 
     log "Nettoyage terminé"
+}
+
+# Lance le nettoyage au plus une fois toutes les CLEANUP_INTERVAL secondes
+LAST_CLEANUP=-1
+cleanup_if_due() {
+    if [ "$LAST_CLEANUP" -lt 0 ] || [ $((SECONDS - LAST_CLEANUP)) -ge "$CLEANUP_INTERVAL" ]; then
+        cleanup_old_files "$RETENTION_DAYS"
+        LAST_CLEANUP=$SECONDS
+    fi
 }
 
 main() {
@@ -305,7 +334,7 @@ main() {
             watch_mode
             ;;
         cleanup)
-            cleanup_old_files "${2:-7}"
+            cleanup_old_files "${2:-$RETENTION_DAYS}"
             ;;
         *)
             process_all_videos
@@ -320,13 +349,14 @@ Usage: $0 [OPTIONS]
 OPTIONS:
   (aucun)       Traite tous les MP4 du dossier une seule fois
   watch         Mode surveillance continue (boucle infinie)
-  cleanup [N]   Nettoie les fichiers de plus de N jours (défaut: 7)
+  cleanup [N]   Supprime originaux et segments de plus de N jours (défaut: 7)
   -h, --help    Affiche cette aide
 
 ENVIRONMENT VARIABLES:
   WATCH_DIR, OUTPUT_DIR, PROCESSING_DIR, DONE_DIR, ERROR_DIR
   LOG_FILE, LOCK_FILE, SEGMENTER
   SEGMENT_DURATION, MAX_SEGMENTS, EXTENSION, POLL_INTERVAL
+  RETENTION_DAYS (défaut 7), CLEANUP_INTERVAL (défaut 3600)
 
 EXEMPLES:
   $0                    # Traite une fois
