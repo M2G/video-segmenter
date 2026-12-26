@@ -271,6 +271,37 @@ static void test_codec_support(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Test 8 - Lecture du fichier d'entree avec gros tampon (input_read / input_seek)
+// ---------------------------------------------------------------------------
+
+static void test_input_io(void) {
+    printf("test_input_io\n");
+
+    const char *path = "/tmp/vs_test_input.bin";
+    FILE *fp = fopen(path, "w");
+    if (!fp) { printf("  [SKIP] ecriture impossible\n"); return; }
+    fputs("0123456789", fp);
+    fclose(fp);
+
+    InputIO io = { .fd = open(path, O_RDONLY), .pos = 0, .size = 10 };
+    uint8_t buf[16];
+
+    TEST_ASSERT(io.fd >= 0, "ouverture du fichier de test");
+    TEST_ASSERT(input_seek(&io, 0, AVSEEK_SIZE) == 10, "AVSEEK_SIZE retourne la taille");
+    TEST_ASSERT(input_read(&io, buf, 4) == 4 && memcmp(buf, "0123", 4) == 0, "lit les 4 premiers octets");
+    TEST_ASSERT(input_seek(&io, 2, SEEK_CUR) == 6, "SEEK_CUR avance de 2");
+    TEST_ASSERT(input_read(&io, buf, 16) == 4 && memcmp(buf, "6789", 4) == 0, "lit la fin du fichier");
+    TEST_ASSERT(input_read(&io, buf, 16) == AVERROR_EOF, "EOF en fin de fichier");
+    TEST_ASSERT(input_seek(&io, -3, SEEK_END) == 7, "SEEK_END depuis la fin");
+    TEST_ASSERT(input_read(&io, buf, 16) == 3 && memcmp(buf, "789", 3) == 0, "lit apres SEEK_END");
+    TEST_ASSERT(input_seek(&io, -1, SEEK_SET) < 0, "position negative refusee");
+    TEST_ASSERT(input_seek(&io, 0, 12345) < 0, "whence inconnu refuse");
+
+    close(io.fd);
+    unlink(path);
+}
+
+// ---------------------------------------------------------------------------
 // Tests d'integration (necessitent le binaire ffmpeg, ignores sinon)
 // ---------------------------------------------------------------------------
 
@@ -350,6 +381,7 @@ int main(void) {
     test_write_index_rename_cleanup();
     test_ensure_capacity_grows();
     test_codec_support();
+    test_input_io();
     test_segment_more_than_old_limit();
     test_segment_rejects_unsupported_codec();
 

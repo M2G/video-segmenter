@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -13,6 +14,10 @@
 
 #define MAX_FILENAME_LENGTH 512
 #define INITIAL_SEGMENTS    256
+// Taille du tampon de lecture du fichier d'entrée. Le défaut de FFmpeg (32 Ko) est trop petit
+// pour un MP4 dont l'audio et la vidéo sont éloignés : chaque saut vide le tampon et le
+// fichier est relu plusieurs fois. Avec 8 Mo, les sauts restent dans le tampon (sans appel système).
+#define INPUT_BUFFER_SIZE   (8 * 1024 * 1024)
 #define FF_INPUT_BUF_SIZE   128
 // Marge de tolérance (secondes) avant la durée cible d'un segment.
 // Sans cette marge, une keyframe arrivant juste après la durée exacte
@@ -79,6 +84,83 @@ static int is_hls_audio_codec(enum AVCodecID id) {
     return id == AV_CODEC_ID_AAC  || id == AV_CODEC_ID_MP3 ||
            id == AV_CODEC_ID_MP2  || id == AV_CODEC_ID_AC3 ||
            id == AV_CODEC_ID_EAC3;
+}
+
+// Lecture du fichier d'entrée avec un gros tampon (voir INPUT_BUFFER_SIZE).
+typedef struct {
+    int     fd;
+    int64_t pos;
+    int64_t size;
+} InputIO;
+
+static int input_read(void *opaque, uint8_t *buf, int buf_size) {
+    InputIO *io = opaque;
+    ssize_t n;
+    do {
+        n = pread(io->fd, buf, (size_t)buf_size, (off_t)io->pos);
+    } while (n < 0 && errno == EINTR);
+
+    if (n < 0) return AVERROR(errno);
+    if (n == 0) return AVERROR_EOF;
+    io->pos += n;
+    return (int)n;
+}
+
+static int64_t input_seek(void *opaque, int64_t offset, int whence) {
+    InputIO *io = opaque;
+    if (whence & AVSEEK_SIZE) return io->size;
+    whence &= ~AVSEEK_FORCE;
+
+    int64_t new_pos;
+    switch (whence) {
+        case SEEK_SET: new_pos = offset; break;
+        case SEEK_CUR: new_pos = io->pos + offset; break;
+        case SEEK_END: new_pos = io->size + offset; break;
+        default:       return AVERROR(EINVAL);
+    }
+    if (new_pos < 0) return AVERROR(EINVAL);
+    io->pos = new_pos;
+    return new_pos;
+}
+
+// Ouvre 'path' en lecture avec un gros tampon. Retourne 0 ou une erreur FFmpeg (< 0).
+// En cas d'échec, l'appelant libère quand même *avio et io->fd via close_input().
+static int open_input(AVFormatContext **ctx, InputIO *io, AVIOContext **avio, const char *path) {
+    struct stat st;
+
+    io->fd = open(path, O_RDONLY);
+    if (io->fd < 0) return AVERROR(errno);
+    if (fstat(io->fd, &st) != 0) return AVERROR(errno);
+    io->pos = 0;
+    io->size = (int64_t)st.st_size;
+
+    uint8_t *buffer = av_malloc(INPUT_BUFFER_SIZE);
+    if (!buffer) return AVERROR(ENOMEM);
+    *avio = avio_alloc_context(buffer, INPUT_BUFFER_SIZE, 0, io, input_read, NULL, input_seek);
+    if (!*avio) {
+        av_free(buffer);
+        return AVERROR(ENOMEM);
+    }
+
+    *ctx = avformat_alloc_context();
+    if (!*ctx) return AVERROR(ENOMEM);
+    (*ctx)->pb = *avio;
+    (*ctx)->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    // En cas d'échec, avformat_open_input libère *ctx et le remet à NULL (pas le pb custom).
+    return avformat_open_input(ctx, path, NULL, NULL);
+}
+
+static void close_input(AVFormatContext **ctx, InputIO *io, AVIOContext **avio) {
+    if (*ctx) avformat_close_input(ctx);
+    if (*avio) {
+        av_freep(&(*avio)->buffer);
+        avio_context_free(avio);
+    }
+    if (io->fd >= 0) {
+        close(io->fd);
+        io->fd = -1;
+    }
 }
 
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
@@ -201,12 +283,16 @@ int max_list_length) {
 
     snprintf(tmp_idx_file, MAX_FILENAME_LENGTH, "%s.tmp", output_idx_file);
 
-    int ff_ret = avformat_open_input(&input_ctx, input_file, NULL, NULL);
+    InputIO input_io = { .fd = -1 };
+    AVIOContext *input_avio = NULL;
+
+    int ff_ret = open_input(&input_ctx, &input_io, &input_avio, input_file);
     if (ff_ret < 0) {
         char errbuf[FF_INPUT_BUF_SIZE];
         av_strerror(ff_ret, errbuf, sizeof(errbuf));
         fprintf(stderr, "Erreur : Impossible d'ouvrir '%s' : %s\n", input_file, errbuf);
-        return SEG_ERR;
+        ret = SEG_ERR;
+        goto cleanup;
     }
     CHECK(avformat_find_stream_info(input_ctx, NULL) < 0, "Impossible de lire les infos. des flux");
 
@@ -371,7 +457,7 @@ int max_list_length) {
         if (output_ctx->pb) avio_closep(&output_ctx->pb);
         avformat_free_context(output_ctx);
     }
-     if (input_ctx) avformat_close_input(&input_ctx);
+    close_input(&input_ctx, &input_io, &input_avio);
 
      if (ret == SEG_OK) printf("Segmentation finished successfully : %u segments created\n", num_segments);
 
