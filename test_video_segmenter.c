@@ -349,6 +349,39 @@ static void test_segment_more_than_old_limit(void) {
     if (system(cmd) != 0) { /* nettoyage best-effort */ }
 }
 
+static void test_segment_playlist_complete(void) {
+    printf("test_segment_playlist_complete\n");
+    if (!ffmpeg_available()) { printf("  [SKIP] ffmpeg absent\n"); return; }
+
+    const char *dir = "/tmp/vs_test_playlist";
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s", dir, dir);
+    if (system(cmd) != 0) return;
+
+    if (!make_test_video("/tmp/vs_test_playlist/in.mp4", 120,
+        "-c:v libx264 -preset ultrafast -g 10 -keyint_min 10 -sc_threshold 0 -c:a aac -b:a 16k")) {
+        printf("  [SKIP] generation de la video impossible\n");
+        return;
+    }
+    // Segmentation rapide : bien plus de segments que d'ecritures de playlist intermediaires.
+    SegResult r = segment_video("/tmp/vs_test_playlist/in.mp4", dir, "/tmp/vs_test_playlist/index.m3u8",
+                                "seg", ".ts", 1, 0);
+    TEST_ASSERT(r == SEG_OK, "segmentation reussie");
+
+    char *content = read_file_content("/tmp/vs_test_playlist/index.m3u8");
+    TEST_ASSERT(content != NULL, "index.m3u8 present");
+    if (content) {
+        int extinf = 0;
+        for (const char *p = content; (p = strstr(p, "#EXTINF:")) != NULL; p++) extinf++;
+        TEST_ASSERT(extinf == 120, "la playlist finale liste les 120 segments");
+        TEST_ASSERT(strstr(content, "seg-120.ts") != NULL, "contient le dernier segment");
+        TEST_ASSERT(strstr(content, "#EXT-X-ENDLIST") != NULL, "contient #EXT-X-ENDLIST");
+        free(content);
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    if (system(cmd) != 0) { /* nettoyage best-effort */ }
+}
+
 static void test_segment_rejects_unsupported_codec(void) {
     printf("test_segment_rejects_unsupported_codec\n");
     if (!ffmpeg_available()) { printf("  [SKIP] ffmpeg absent\n"); return; }
@@ -383,6 +416,7 @@ int main(void) {
     test_codec_support();
     test_input_io();
     test_segment_more_than_old_limit();
+    test_segment_playlist_complete();
     test_segment_rejects_unsupported_codec();
 
     printf("\n=== Resultat : %d/%d tests reussis ===\n", tests_passed, tests_run);

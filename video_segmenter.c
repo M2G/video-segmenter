@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
 
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -14,6 +15,11 @@
 
 #define MAX_FILENAME_LENGTH 512
 #define INITIAL_SEGMENTS    256
+// Réécrire toute la playlist à chaque segment coûte O(n) par segment, donc O(n²) au total
+// (6000 segments : 5,4 s au lieu de 0,25 s). En mode VOD, la playlist intermédiaire sert
+// seulement à suivre l'avancement : une écriture par seconde suffit. La playlist finale
+// est toujours écrite. En fenêtre glissante (live), la liste est bornée : on écrit à chaque segment.
+#define INDEX_WRITE_INTERVAL 1.0
 // Taille du tampon de lecture du fichier d'entrée. Le défaut de FFmpeg (32 Ko) est trop petit
 // pour un MP4 dont l'audio et la vidéo sont éloignés : chaque saut vide le tampon et le
 // fichier est relu plusieurs fois. Avec 8 Mo, les sauts restent dans le tampon (sans appel système).
@@ -163,6 +169,12 @@ static void close_input(AVFormatContext **ctx, InputIO *io, AVIOContext **avio) 
     }
 }
 
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
      AVStream *out_stream = avformat_new_stream(output_ctx, NULL);
 
@@ -274,6 +286,7 @@ int max_list_length) {
     double segment_start = 0.0;
     double pkt_time = 0.0;
     double seg_end_time = 0.0; // fin (pts + durée) du dernier paquet vidéo vu
+    double last_index_write = -INDEX_WRITE_INTERVAL; // pour écrire la 1re playlist tout de suite
 
     int input_video_idx = -1;
     int input_audio_idx = -1;
@@ -397,8 +410,12 @@ int max_list_length) {
                     }
                 }
             }
-            // write_index_file
-            write_index_file(output_idx_file, tmp_idx_file, num_segments, durations, list_offset, base_file_name, base_file_ext, max_duration, 0);
+            // playlist intermédiaire : à chaque segment en fenêtre glissante, au plus 1 fois/s en VOD
+            double now = monotonic_seconds();
+            if (max_list_length > 0 || now - last_index_write >= INDEX_WRITE_INTERVAL) {
+                write_index_file(output_idx_file, tmp_idx_file, num_segments, durations, list_offset, base_file_name, base_file_ext, max_duration, 0);
+                last_index_write = now;
+            }
 
             ++output_idx;
 
