@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -11,7 +12,7 @@
 #include "libavutil/mathematics.h"
 
 #define MAX_FILENAME_LENGTH 512
-#define MAX_SEGMENTS        4096
+#define INITIAL_SEGMENTS    256
 #define FF_INPUT_BUF_SIZE   128
 // Marge de tolérance (secondes) avant la durée cible d'un segment.
 // Sans cette marge, une keyframe arrivant juste après la durée exacte
@@ -42,6 +43,42 @@ do {                                                          \
 static double packet_time(const AVPacket *pkt, double time_base, double fallback) {
     int64_t ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
     return ts == AV_NOPTS_VALUE ? fallback : (double)ts * time_base;
+}
+
+// Garantit que le tableau 'arr' peut contenir au moins 'needed' éléments.
+// La capacité double à chaque fois (coût amorti constant).
+static SegResult ensure_capacity(double **arr, size_t *capacity, size_t needed) {
+    if (needed <= *capacity) return SEG_OK;
+
+    size_t new_cap = *capacity ? *capacity : INITIAL_SEGMENTS;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2 / sizeof(double)) {
+            fprintf(stderr, "Erreur: Trop de segments\n");
+            return SEG_ERR;
+        }
+        new_cap *= 2;
+    }
+
+    double *tmp = realloc(*arr, new_cap * sizeof(double));
+    if (!tmp) {
+        fprintf(stderr, "Erreur: Mémoire insuffisante pour %zu segments\n", new_cap);
+        return SEG_ERR;
+    }
+    *arr = tmp;
+    *capacity = new_cap;
+    return SEG_OK;
+}
+
+// Le MPEG-TS/HLS en copie directe (sans ré-encodage) n'accepte que certains codecs.
+// Retourne 1 si le flux peut être copié tel quel.
+static int is_hls_video_codec(enum AVCodecID id) {
+    return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC;
+}
+
+static int is_hls_audio_codec(enum AVCodecID id) {
+    return id == AV_CODEC_ID_AAC  || id == AV_CODEC_ID_MP3 ||
+           id == AV_CODEC_ID_MP2  || id == AV_CODEC_ID_AC3 ||
+           id == AV_CODEC_ID_EAC3;
 }
 
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
@@ -145,7 +182,8 @@ int max_list_length) {
 
     char current_file_name[MAX_FILENAME_LENGTH];
     char tmp_idx_file[MAX_FILENAME_LENGTH];
-    double durations[MAX_SEGMENTS + 1];
+    double *durations = NULL;
+    size_t durations_cap = 0;
     unsigned int max_duration = 0;
     unsigned int num_segments = 0;
     unsigned int output_idx = 1;
@@ -179,6 +217,16 @@ int max_list_length) {
         if (type == AVMEDIA_TYPE_AUDIO && input_audio_idx < 0) input_audio_idx = i;
     }
     CHECK(input_video_idx < 0, "Aucun flux vidéo trouvé");
+    {
+        enum AVCodecID vid = input_ctx->streams[input_video_idx]->codecpar->codec_id;
+        CHECK(!is_hls_video_codec(vid), "Codec vidéo '%s' non supporté (H.264 ou HEVC attendu)",
+              avcodec_get_name(vid));
+        if (input_audio_idx >= 0) {
+            enum AVCodecID aid = input_ctx->streams[input_audio_idx]->codecpar->codec_id;
+            CHECK(!is_hls_audio_codec(aid), "Codec audio '%s' non supporté (AAC, MP3, MP2, AC3 ou EAC3 attendu)",
+                  avcodec_get_name(aid));
+        }
+    }
     printf("Flux vidéo : idx %d\n", input_video_idx);
     if (input_audio_idx >= 0) printf("Flux audio : idx %d\n", input_audio_idx);
 
@@ -238,6 +286,8 @@ int max_list_length) {
 
             // La nouvelle keyframe marque la fin exacte du segment précédent
             double seg_dur = pkt_time - segment_start;
+            CHECK(ensure_capacity(&durations, &durations_cap, (size_t)num_segments + 1) != SEG_OK,
+                  "Impossible d'agrandir la liste des segments");
             unsigned int seg_dur_rounded = (unsigned int)rint(seg_dur);
             durations[num_segments] = seg_dur;
             if (seg_dur_rounded > max_duration) max_duration = seg_dur_rounded;
@@ -263,14 +313,6 @@ int max_list_length) {
             }
             // write_index_file
             write_index_file(output_idx_file, tmp_idx_file, num_segments, durations, list_offset, base_file_name, base_file_ext, max_duration, 0);
-
-            // error fatal, stop -> set ret 'SEG_ERR' and goto
-            if (num_segments >= MAX_SEGMENTS) {
-                fprintf(stderr, "Too many segments (%u)\n", MAX_SEGMENTS);
-                av_packet_unref(pkt);
-                ret = SEG_ERR;
-                goto cleanup;
-            }
 
             ++output_idx;
 
@@ -306,23 +348,24 @@ int max_list_length) {
     }
 
     // last segm
-    if (num_segments < MAX_SEGMENTS) {
-        av_write_trailer(output_ctx);
-        avio_closep(&output_ctx->pb);
-        if (num_segments > 0 || !wait_first_keyframe) {
-            // fin du dernier paquet (pts + durée), pas seulement son début
-            double last_dur = seg_end_time - segment_start;
-            if (last_dur < 0.001) last_dur = 0.001;
-            unsigned int last_rounded = (unsigned int)rint(last_dur);
-            durations[num_segments] = last_dur;
-            if (last_rounded > max_duration) max_duration = last_rounded;
-            num_segments++;
+    av_write_trailer(output_ctx);
+    avio_closep(&output_ctx->pb);
+    if (num_segments > 0 || !wait_first_keyframe) {
+        // fin du dernier paquet (pts + durée), pas seulement son début
+        double last_dur = seg_end_time - segment_start;
+        if (last_dur < 0.001) last_dur = 0.001;
+        unsigned int last_rounded = (unsigned int)rint(last_dur);
+        CHECK(ensure_capacity(&durations, &durations_cap, (size_t)num_segments + 1) != SEG_OK,
+              "Impossible d'agrandir la liste des segments");
+        durations[num_segments] = last_dur;
+        if (last_rounded > max_duration) max_duration = last_rounded;
+        num_segments++;
 
-            write_index_file(output_idx_file, tmp_idx_file, num_segments, durations,
-                 list_offset, base_file_name, base_file_ext, max_duration, 1);
-        }
+        ret = write_index_file(output_idx_file, tmp_idx_file, num_segments, durations,
+             list_offset, base_file_name, base_file_ext, max_duration, 1);
     }
     cleanup:
+    free(durations);
      if (pkt) av_packet_free(&pkt);
     if (output_ctx) {
         if (output_ctx->pb) avio_closep(&output_ctx->pb);
