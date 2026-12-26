@@ -8,7 +8,6 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <time.h>
-#include <pthread.h>
 
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -21,16 +20,6 @@
 // seulement à suivre l'avancement : une écriture par seconde suffit. La playlist finale
 // est toujours écrite. En fenêtre glissante (live), la liste est bornée : on écrit à chaque segment.
 #define INDEX_WRITE_INTERVAL 1.0
-
-// Pipeline lecture / écriture (OPTIONNEL, désactivé par défaut : SEGMENTER_PIPELINE=1 pour l'activer).
-// Un thread lit et démultiplexe le fichier d'entrée pendant que le thread principal découpe et écrit
-// les segments. Les paquets passent par une file bornée, par lots (un verrou par lot, pas par paquet).
-// Mesuré sur un Linux avec le fichier en cache, le pipeline est PLUS LENT (la synchronisation coûte
-// plus que le travail par paquet). Il peut être plus rapide quand lecture et écriture coûtent cher
-// dans le noyau (ex. Docker Desktop sur Mac) : à mesurer avant de l'activer.
-#define PIPELINE_QUEUE_PACKETS 256
-#define PIPELINE_QUEUE_BYTES   (64 * 1024 * 1024)
-#define PIPELINE_BATCH         32
 // Taille du tampon de lecture du fichier d'entrée. Le défaut de FFmpeg (32 Ko) est trop petit
 // pour un MP4 dont l'audio et la vidéo sont éloignés : chaque saut vide le tampon et le
 // fichier est relu plusieurs fois. Avec 8 Mo, les sauts restent dans le tampon (sans appel système).
@@ -186,181 +175,6 @@ static double monotonic_seconds(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-// ---------------------------------------------------------------------------
-// Lecteur de paquets : lecture directe, ou dans un thread dédié (pipeline).
-// ---------------------------------------------------------------------------
-typedef struct {
-    AVFormatContext *ctx;
-    int              threaded;   // 1 si le thread de lecture tourne
-    pthread_t        thread;
-    pthread_mutex_t  mu;
-    pthread_cond_t   not_empty;  // le consommateur attend des paquets
-    pthread_cond_t   not_full;   // le lecteur attend de la place
-    AVPacket       **slots;      // file circulaire partagée
-    size_t           head;
-    size_t           count;
-    size_t           bytes;      // taille des données en file
-    int              eof;        // le lecteur a fini (fin de fichier ou erreur)
-    int              read_ret;   // dernier retour de av_read_frame (< 0 quand eof)
-    int              stop;       // le consommateur demande l'arrêt
-    // Lot courant du consommateur (accessible sans verrou, uniquement par lui)
-    AVPacket        *local[PIPELINE_BATCH];
-    int              local_n;
-    int              local_pos;
-} PacketReader;
-
-static void *reader_main(void *arg) {
-    PacketReader *r = arg;
-    AVPacket *batch[PIPELINE_BATCH] = {0};
-    int ret = 0;
-
-    for (int i = 0; i < PIPELINE_BATCH; i++) {
-        batch[i] = av_packet_alloc();
-        if (!batch[i]) ret = AVERROR(ENOMEM);
-    }
-
-    while (ret >= 0) {
-        int n = 0;
-        size_t batch_bytes = 0;
-        while (n < PIPELINE_BATCH) {
-            ret = av_read_frame(r->ctx, batch[n]);
-            if (ret < 0) break;
-            batch_bytes += (size_t)batch[n]->size;
-            n++;
-        }
-
-        if (n > 0) {
-            pthread_mutex_lock(&r->mu);
-            while (!r->stop && (r->count + (size_t)n > PIPELINE_QUEUE_PACKETS || r->bytes >= PIPELINE_QUEUE_BYTES))
-                pthread_cond_wait(&r->not_full, &r->mu);
-            if (r->stop) {
-                pthread_mutex_unlock(&r->mu);
-                break;
-            }
-            for (int i = 0; i < n; i++) {
-                size_t idx = (r->head + r->count + (size_t)i) % PIPELINE_QUEUE_PACKETS;
-                AVPacket *tmp = r->slots[idx];   // le créneau est vide : on échange les structures
-                r->slots[idx] = batch[i];
-                batch[i] = tmp;
-            }
-            r->count += (size_t)n;
-            r->bytes += batch_bytes;
-            pthread_cond_signal(&r->not_empty);
-            pthread_mutex_unlock(&r->mu);
-        }
-    }
-
-    pthread_mutex_lock(&r->mu);
-    r->eof = 1;
-    r->read_ret = ret < 0 ? ret : AVERROR_EOF;
-    pthread_cond_signal(&r->not_empty);
-    pthread_mutex_unlock(&r->mu);
-
-    for (int i = 0; i < PIPELINE_BATCH; i++) {
-        if (batch[i]) av_packet_unref(batch[i]);
-        av_packet_free(&batch[i]);
-    }
-    return NULL;
-}
-
-// Démarre le lecteur. Si 'threaded' vaut 0 (ou si le thread ne peut pas démarrer),
-// la lecture reste directe dans le thread appelant.
-static void reader_start(PacketReader *r, AVFormatContext *ctx, int threaded) {
-    memset(r, 0, sizeof(*r));
-    r->ctx = ctx;
-    if (!threaded) return;
-
-    r->slots = calloc(PIPELINE_QUEUE_PACKETS, sizeof(*r->slots));
-    if (!r->slots) return;
-    for (size_t i = 0; i < PIPELINE_QUEUE_PACKETS; i++) {
-        r->slots[i] = av_packet_alloc();
-        if (!r->slots[i]) goto fail_slots;
-    }
-    for (int i = 0; i < PIPELINE_BATCH; i++) {
-        r->local[i] = av_packet_alloc();
-        if (!r->local[i]) goto fail_slots;
-    }
-    if (pthread_mutex_init(&r->mu, NULL) != 0) goto fail_slots;
-    if (pthread_cond_init(&r->not_empty, NULL) != 0) goto fail_mutex;
-    if (pthread_cond_init(&r->not_full, NULL) != 0) goto fail_empty;
-    if (pthread_create(&r->thread, NULL, reader_main, r) != 0) goto fail_full;
-    r->threaded = 1;
-    return;
-
-fail_full:  pthread_cond_destroy(&r->not_full);
-fail_empty: pthread_cond_destroy(&r->not_empty);
-fail_mutex: pthread_mutex_destroy(&r->mu);
-fail_slots:
-    if (r->slots) {
-        for (size_t i = 0; i < PIPELINE_QUEUE_PACKETS; i++) av_packet_free(&r->slots[i]);
-    }
-    for (int i = 0; i < PIPELINE_BATCH; i++) av_packet_free(&r->local[i]);
-    free(r->slots);
-    r->slots = NULL;
-}
-
-// Même contrat que av_read_frame : >= 0 si un paquet est retourné, < 0 en fin de flux ou erreur.
-static int reader_next(PacketReader *r, AVPacket *pkt) {
-    if (!r->threaded) return av_read_frame(r->ctx, pkt);
-
-    if (r->local_pos >= r->local_n) {
-        // Lot épuisé : on en prend un nouveau dans la file (un seul verrou pour tout le lot).
-        pthread_mutex_lock(&r->mu);
-        while (r->count == 0 && !r->eof)
-            pthread_cond_wait(&r->not_empty, &r->mu);
-
-        if (r->count == 0) {   // ici, la file est vide parce que le lecteur a fini
-            int ret = r->read_ret < 0 ? r->read_ret : AVERROR_EOF;
-            pthread_mutex_unlock(&r->mu);
-            return ret;
-        }
-
-        int n = r->count < PIPELINE_BATCH ? (int)r->count : PIPELINE_BATCH;
-        for (int i = 0; i < n; i++) {
-            size_t idx = (r->head + (size_t)i) % PIPELINE_QUEUE_PACKETS;
-            AVPacket *tmp = r->slots[idx];
-            r->slots[idx] = r->local[i];     // le paquet local est vide : on le rend à la file
-            r->local[i] = tmp;
-            r->bytes -= (size_t)r->local[i]->size;
-        }
-        r->head = (r->head + (size_t)n) % PIPELINE_QUEUE_PACKETS;
-        r->count -= (size_t)n;
-        r->local_n = n;
-        r->local_pos = 0;
-        pthread_cond_signal(&r->not_full);
-        pthread_mutex_unlock(&r->mu);
-    }
-
-    av_packet_move_ref(pkt, r->local[r->local_pos++]);
-    return 0;
-}
-
-// Arrête le lecteur et libère la file. À appeler avant de fermer le contexte d'entrée.
-static void reader_stop(PacketReader *r) {
-    if (!r->threaded) return;
-
-    pthread_mutex_lock(&r->mu);
-    r->stop = 1;
-    pthread_cond_broadcast(&r->not_full);
-    pthread_mutex_unlock(&r->mu);
-    pthread_join(r->thread, NULL);
-
-    for (size_t i = 0; i < PIPELINE_QUEUE_PACKETS; i++) av_packet_free(&r->slots[i]);   // unref + free
-    for (int i = 0; i < PIPELINE_BATCH; i++) av_packet_free(&r->local[i]);
-    free(r->slots);
-    pthread_cond_destroy(&r->not_full);
-    pthread_cond_destroy(&r->not_empty);
-    pthread_mutex_destroy(&r->mu);
-    r->threaded = 0;
-    r->slots = NULL;
-}
-
-// Pipeline désactivé par défaut ; SEGMENTER_PIPELINE=1 l'active (pour comparer).
-static int pipeline_enabled(void) {
-    const char *v = getenv("SEGMENTER_PIPELINE");
-    return v && strcmp(v, "1") == 0;
-}
-
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
      AVStream *out_stream = avformat_new_stream(output_ctx, NULL);
 
@@ -483,7 +297,6 @@ int max_list_length) {
     snprintf(tmp_idx_file, MAX_FILENAME_LENGTH, "%s.tmp", output_idx_file);
 
     InputIO input_io = { .fd = -1 };
-    PacketReader reader = {0};
     AVIOContext *input_avio = NULL;
 
     int ff_ret = open_input(&input_ctx, &input_io, &input_avio, input_file);
@@ -537,18 +350,12 @@ int max_list_length) {
         avio_closep(&output_ctx->pb);
         CHECK(1, "Impossible d'écrire l'en-tête MPEG-TS");
     }
-    // Time bases copiées maintenant : le thread de lecture manipule input_ctx pendant la boucle.
-    const AVRational in_video_tb = input_ctx->streams[input_video_idx]->time_base;
-    const AVRational in_audio_tb = input_audio_idx >= 0 ? input_ctx->streams[input_audio_idx]->time_base : in_video_tb;
-    const double video_pts2time = av_q2d(in_video_tb);
+    const double video_pts2time = av_q2d(input_ctx->streams[input_video_idx]->time_base);
     // alloc packet
     pkt = av_packet_alloc();
     CHECK(!pkt, "Impossible d'allouer AVPacket");
 
-    reader_start(&reader, input_ctx, pipeline_enabled());
-    printf("Lecture : %s\n", reader.threaded ? "pipeline (thread de lecture dedie)" : "sequentielle");
-
-    while (reader_next(&reader, pkt) >= 0) {
+    while (av_read_frame(input_ctx, pkt) >= 0) {
         int is_keyframe = 0;
         int orginal_stream_idx = pkt->stream_index;
 
@@ -627,11 +434,11 @@ int max_list_length) {
         }
 
         // Rescale timestamp : base tempo. input to output
-        const AVRational in_tb = (orginal_stream_idx == input_video_idx) ? in_video_tb : in_audio_tb;
+        AVStream *in_stream = input_ctx->streams[orginal_stream_idx];
         AVStream *out_stream = output_ctx->streams[pkt->stream_index];
-        pkt->pts = av_rescale_q_rnd(pkt->pts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->dts = av_rescale_q_rnd(pkt->dts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->duration = av_rescale_q(pkt->duration, in_tb, out_stream->time_base);
+        pkt->pts = av_rescale_q_rnd(pkt->pts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        pkt->dts = av_rescale_q_rnd(pkt->dts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        pkt->duration = av_rescale_q(pkt->duration, in_stream->time_base, out_stream->time_base);
         pkt->pos = -1;
 
         // erreur fatal, stop and do not continue
@@ -667,7 +474,6 @@ int max_list_length) {
         if (output_ctx->pb) avio_closep(&output_ctx->pb);
         avformat_free_context(output_ctx);
     }
-    reader_stop(&reader);
     close_input(&input_ctx, &input_io, &input_avio);
 
      if (ret == SEG_OK) printf("Segmentation finished successfully : %u segments created\n", num_segments);
