@@ -37,6 +37,13 @@ do {                                                          \
     }                                                         \
 } while((void)0, 0)
 
+// Temps (en secondes) d'un paquet : pts si présent, sinon dts, sinon 'fallback'.
+// Certains flux n'ont pas de pts (AV_NOPTS_VALUE) : le multiplier tel quel donne une valeur absurde.
+static double packet_time(const AVPacket *pkt, double time_base, double fallback) {
+    int64_t ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+    return ts == AV_NOPTS_VALUE ? fallback : (double)ts * time_base;
+}
+
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
      AVStream *out_stream = avformat_new_stream(output_ctx, NULL);
 
@@ -60,7 +67,7 @@ static SegResult write_index_file(
     const char        *index,
     const char        *tmp_index,
     unsigned int       num_segments,
-    const unsigned int *durations,
+    const double       *durations,
     unsigned int       offset,
     const char        *prefix,
     const char        *ext,
@@ -79,11 +86,11 @@ static SegResult write_index_file(
                 "#EXT-X-VERSION:3\n"
                 "#EXT-X-MEDIA-SEQUENCE:%u\n"
                 "#EXT-X-TARGETDURATION:%u\n",
-            offset, max_duration);
+            offset, max_duration < 1 ? 1 : max_duration);
 
     for (unsigned int i = 0; i < num_segments; i++) {
         // if (fp, duration[i], prefix, i + offset, ext < 0) fclose(fp);
-        if (fprintf(fp, "#EXTINF:%u,\n%s-%u%s\n", durations[i], prefix, i + offset, ext) < 0) {
+        if (fprintf(fp, "#EXTINF:%.3f,\n%s-%u%s\n", durations[i], prefix, i + offset, ext) < 0) {
             fprintf(stderr, "Erreur : Échec écriture idx\n");
             fclose(fp);
 
@@ -138,7 +145,7 @@ int max_list_length) {
 
     char current_file_name[MAX_FILENAME_LENGTH];
     char tmp_idx_file[MAX_FILENAME_LENGTH];
-    unsigned int durations[MAX_SEGMENTS + 1];
+    double durations[MAX_SEGMENTS + 1];
     unsigned int max_duration = 0;
     unsigned int num_segments = 0;
     unsigned int output_idx = 1;
@@ -146,7 +153,7 @@ int max_list_length) {
 
     double segment_start = 0.0;
     double pkt_time = 0.0;
-    double prev_pkt_time = 0.0;
+    double seg_end_time = 0.0; // fin (pts + durée) du dernier paquet vidéo vu
 
     int input_video_idx = -1;
     int input_audio_idx = -1;
@@ -206,11 +213,10 @@ int max_list_length) {
         int orginal_stream_idx = pkt->stream_index;
 
         if (pkt->stream_index == input_video_idx) {
-            pkt_time = pkt->pts * video_pts2time;
+            pkt_time = packet_time(pkt, video_pts2time, pkt_time);
             is_keyframe = pkt->flags & AV_PKT_FLAG_KEY;
             if (is_keyframe && wait_first_keyframe) {
                 wait_first_keyframe = 0;
-                prev_pkt_time = pkt_time;
                 segment_start = pkt_time;
             }
             pkt->stream_index = output_video_idx;
@@ -230,9 +236,11 @@ int max_list_length) {
             avio_flush(output_ctx->pb);
             avio_closep(&output_ctx->pb);
 
-            unsigned int seg_dur = (unsigned int)rint(prev_pkt_time - segment_start);
+            // La nouvelle keyframe marque la fin exacte du segment précédent
+            double seg_dur = pkt_time - segment_start;
+            unsigned int seg_dur_rounded = (unsigned int)rint(seg_dur);
             durations[num_segments] = seg_dur;
-            if (seg_dur > max_duration) max_duration = seg_dur;
+            if (seg_dur_rounded > max_duration) max_duration = seg_dur_rounded;
             num_segments++;
 
             char old_filename[MAX_FILENAME_LENGTH];
@@ -241,13 +249,16 @@ int max_list_length) {
                 snprintf(old_filename, MAX_FILENAME_LENGTH, "%s/%s-%u%s", base_dirpath, base_file_name, list_offset, base_file_ext);
                 list_offset++;
                 num_segments--;
+                unsigned int removed_rounded = (unsigned int)rint(durations[0]);
                 memmove(durations, durations + 1, num_segments * sizeof(durations[0]));
 
-                // cacul (again) max dur only if seg deleted was max
-                if (durations[0] >= max_duration) {
+                // recalcule le max seulement si le segment supprimé était le plus long
+                if (removed_rounded >= max_duration) {
                     max_duration = 0;
-                    for (unsigned int i = 0; i < num_segments; i++)
-                        if (durations[i] > max_duration) max_duration = durations[i];
+                    for (unsigned int i = 0; i < num_segments; i++) {
+                        unsigned int d = (unsigned int)rint(durations[i]);
+                        if (d > max_duration) max_duration = d;
+                    }
                 }
             }
             // write_index_file
@@ -272,8 +283,10 @@ int max_list_length) {
             if (old_filename[0]) unlink(old_filename);
             segment_start = pkt_time;
         }
-        if (pkt->stream_index == output_video_idx)
-            prev_pkt_time = pkt_time;
+        if (pkt->stream_index == output_video_idx) {
+            double end = pkt_time + pkt->duration * video_pts2time;
+            if (end > seg_end_time) seg_end_time = end;
+        }
 
         // Rescale timestamp : base tempo. input to output
         AVStream *in_stream = input_ctx->streams[orginal_stream_idx];
@@ -297,10 +310,12 @@ int max_list_length) {
         av_write_trailer(output_ctx);
         avio_closep(&output_ctx->pb);
         if (num_segments > 0 || !wait_first_keyframe) {
-            unsigned int last_dur = (unsigned int)rint(pkt_time - segment_start);
-            if (last_dur == 0) last_dur = 1; // dur min 1.
+            // fin du dernier paquet (pts + durée), pas seulement son début
+            double last_dur = seg_end_time - segment_start;
+            if (last_dur < 0.001) last_dur = 0.001;
+            unsigned int last_rounded = (unsigned int)rint(last_dur);
             durations[num_segments] = last_dur;
-            if (last_dur > max_duration) max_duration = last_dur;
+            if (last_rounded > max_duration) max_duration = last_rounded;
             num_segments++;
 
             write_index_file(output_idx_file, tmp_idx_file, num_segments, durations,

@@ -77,7 +77,7 @@ static void test_write_index_basic(void) {
 
     const char *index_path = "/tmp/test_index.m3u8";
     const char *tmp_path   = "/tmp/test_index.m3u8.tmp";
-    unsigned int durations[3] = {10, 9, 11};
+    double durations[3] = {10.0, 9.0, 11.0};
 
     SegResult ret = write_index_file(
         index_path, tmp_path,
@@ -100,9 +100,9 @@ static void test_write_index_basic(void) {
         TEST_ASSERT(strstr(content, "#EXT-X-VERSION:3") != NULL, "contient #EXT-X-VERSION:3");
         TEST_ASSERT(strstr(content, "#EXT-X-MEDIA-SEQUENCE:1") != NULL, "contient le bon offset");
         TEST_ASSERT(strstr(content, "#EXT-X-TARGETDURATION:11") != NULL, "contient la bonne duree max");
-        TEST_ASSERT(strstr(content, "#EXTINF:10,\nsegment-1.ts") != NULL, "contient le segment 1");
-        TEST_ASSERT(strstr(content, "#EXTINF:9,\nsegment-2.ts") != NULL, "contient le segment 2");
-        TEST_ASSERT(strstr(content, "#EXTINF:11,\nsegment-3.ts") != NULL, "contient le segment 3");
+        TEST_ASSERT(strstr(content, "#EXTINF:10.000,\nsegment-1.ts") != NULL, "contient le segment 1");
+        TEST_ASSERT(strstr(content, "#EXTINF:9.000,\nsegment-2.ts") != NULL, "contient le segment 2");
+        TEST_ASSERT(strstr(content, "#EXTINF:11.000,\nsegment-3.ts") != NULL, "contient le segment 3");
         free(content);
     }
 
@@ -118,7 +118,7 @@ static void test_write_index_islast_true(void) {
 
     const char *index_path = "/tmp/test_index_last.m3u8";
     const char *tmp_path   = "/tmp/test_index_last.m3u8.tmp";
-    unsigned int durations[1] = {5};
+    double durations[1] = {5.0};
 
     SegResult ret = write_index_file(
         index_path, tmp_path,
@@ -150,7 +150,7 @@ static void test_write_index_islast_false(void) {
 
     const char *index_path = "/tmp/test_index_notlast.m3u8";
     const char *tmp_path   = "/tmp/test_index_notlast.m3u8.tmp";
-    unsigned int durations[1] = {5};
+    double durations[1] = {5.0};
 
     SegResult ret = write_index_file(
         index_path, tmp_path,
@@ -182,7 +182,7 @@ static void test_write_index_empty(void) {
 
     const char *index_path = "/tmp/test_index_empty.m3u8";
     const char *tmp_path   = "/tmp/test_index_empty.m3u8.tmp";
-    unsigned int durations[1] = {0};  // tableau non utilisé si num_segments=0
+    double durations[1] = {0.0};  // tableau non utilisé si num_segments=0
 
     // S'assure qu'aucun fichier residuel d'un test precedent ne fausse le resultat
     unlink(index_path);
@@ -209,7 +209,7 @@ static void test_write_index_rename_cleanup(void) {
 
     const char *index_path = "/tmp/test_index_rename.m3u8";
     const char *tmp_path   = "/tmp/test_index_rename.m3u8.tmp";
-    unsigned int durations[1] = {7};
+    double durations[1] = {7.0};
 
     unlink(index_path);
     unlink(tmp_path);
