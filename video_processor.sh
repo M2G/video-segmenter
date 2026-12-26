@@ -23,6 +23,10 @@ MAX_SEGMENTS="${MAX_SEGMENTS:-0}"
 EXTENSION="${EXTENSION:-.ts}"
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
 
+# Nom du fichier que inotify vient d'annoncer comme complet (voir watch_mode).
+# Il est alors traité sans le contrôle de stabilité de 2 s.
+READY_FILE=""
+
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
@@ -36,6 +40,24 @@ init_directories() {
     mkdir -p "$(dirname "$LOG_FILE")"
     mkdir -p "$(dirname "$LOCK_FILE")"
     touch "$LOG_FILE"
+}
+
+# Heure en millisecondes (GNU date). macOS n'a pas %N : on retombe sur la seconde.
+now_ms() {
+    local t
+    t=$(date +%s%3N 2>/dev/null)
+    case "$t" in
+        ""|*N*) echo $(( $(date +%s) * 1000 )) ;;
+        *)      echo "$t" ;;
+    esac
+}
+
+file_size() {
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        stat -f%z "$1" 2>/dev/null || echo 0
+    else
+        stat -c%s "$1" 2>/dev/null || echo 0
+    fi
 }
 
 is_file_stable() {
@@ -108,21 +130,35 @@ process_video() {
         return 1
     fi
 
-    log "Vérification de la stabilité du fichier..."
-    local attempts=0
-    local max_attempts=5
+    local file_bytes
+    file_bytes=$(file_size "$processing_file")
 
-    while ! is_file_stable "$processing_file"; do
-        attempts=$((attempts + 1))
-        if [ $attempts -gt $max_attempts ]; then
-            error "Timeout: le fichier n'est pas stable après $((max_attempts * 2)) secondes"
-            mv "$processing_file" "$ERROR_DIR/"
-            return 1
-        fi
-        log "Tentative $attempts/$max_attempts - Fichier potentiellement en cours d'écriture, attente..."
-    done
+    local t_start t_stable t_done
+    t_start=$(now_ms)
 
-    log "Fichier stable, début du traitement"
+    # Un renommage dans le dossier (moved_to) est atomique : le fichier est complet, le
+    # contrôle est inutile. Un fichier vide passe quand même par la vérification.
+    if [ -n "$READY_FILE" ] && [ "$filename" = "$READY_FILE" ] && [ "$file_bytes" -gt 0 ]; then
+        log "Fichier renommé dans le dossier (complet), pas de contrôle de stabilité"
+    else
+        log "Vérification de la stabilité du fichier..."
+        local attempts=0
+        local max_attempts=5
+
+        while ! is_file_stable "$processing_file"; do
+            attempts=$((attempts + 1))
+            if [ $attempts -gt $max_attempts ]; then
+                error "Timeout: le fichier n'est pas stable après $((max_attempts * 2)) secondes"
+                mv "$processing_file" "$ERROR_DIR/"
+                return 1
+            fi
+            log "Tentative $attempts/$max_attempts - Fichier potentiellement en cours d'écriture, attente..."
+        done
+
+        log "Fichier stable, début du traitement"
+        file_bytes=$(file_size "$processing_file")
+    fi
+    t_stable=$(now_ms)
 
     local output_subdir="$OUTPUT_DIR/$name_without_ext"
     local index_file="$output_subdir/${name_without_ext}.m3u8"
@@ -145,7 +181,14 @@ Index: ${name_without_ext}.m3u8
 EOF
 
         log "Fichiers générés dans: $output_subdir"
-        log "Nombre de segments: $(ls -1 "$output_subdir"/segment-*.ts 2>/dev/null | wc -l)"
+        local segments
+        segments=$(ls -1 "$output_subdir"/segment-*.ts 2>/dev/null | wc -l)
+        log "Nombre de segments: $segments"
+
+        t_done=$(now_ms)
+        log "Perf: $(awk -v b="$file_bytes" -v s="$((t_stable - t_start))" -v g="$((t_done - t_stable))" -v n="$segments" \
+            'BEGIN { mb = b / 1048576; sec = (g > 0 ? g : 1) / 1000;
+                     printf "taille=%.0f Mo | stabilité=%d ms | segmentation=%d ms | débit=%.1f Mo/s | segments=%d", mb, s, g, mb / sec, n }')"
         return 0
     else
         error "Échec de la segmentation: $filename"
@@ -208,6 +251,7 @@ watch_mode() {
     log "Surveillance par inotify (filet de sécurité : ${POLL_INTERVAL}s)"
     while true; do
         process_all_videos
+        READY_FILE=""
 
         # Un fichier arrivé pendant le traitement n'a déclenché aucun événement :
         # on le traite tout de suite, sans attendre
@@ -216,9 +260,19 @@ watch_mode() {
             continue
         fi
 
-        # Se réveille dès qu'un fichier est terminé d'écrire (close_write)
-        # ou renommé dans le dossier (moved_to). Le timeout rattrape un événement manqué.
-        inotifywait -q -t "$POLL_INTERVAL" -e close_write -e moved_to "$WATCH_DIR" >/dev/null 2>&1
+        # Se réveille dès qu'un .mp4 est fermé après écriture (close_write) ou renommé
+        # dans le dossier (moved_to). Les fichiers temporaires (.part...) sont ignorés.
+        # Le timeout rattrape un événement manqué.
+        local event
+        event=$(inotifywait -q -t "$POLL_INTERVAL" -e close_write -e moved_to \
+            --format '%e|%f' --includei '\.mp4$' "$WATCH_DIR" 2>/dev/null)
+
+        # Seul un renommage prouve que le fichier est complet. Un close_write peut se
+        # répéter pendant une écriture en plusieurs fois : le contrôle de stabilité reste actif.
+        case "$event" in
+            *MOVED_TO*) READY_FILE="${event#*|}" ;;
+            *)          READY_FILE="" ;;
+        esac
     done
 }
 
