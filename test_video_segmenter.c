@@ -3,7 +3,7 @@
 // Tests unitaires pour video_segmenter.c
 //
 // Compilation :
-//   gcc -Wall -Wextra -O0 -g test_video_segmenter.c -o test_video_segmenter \
+//   gcc -Wall -Wextra -O0 -g -pthread test_video_segmenter.c -o test_video_segmenter \
 //       $(pkg-config --cflags --libs libavformat libavcodec libavutil) -lm
 //
 // Exécution :
@@ -382,6 +382,42 @@ static void test_segment_playlist_complete(void) {
     if (system(cmd) != 0) { /* nettoyage best-effort */ }
 }
 
+static void test_pipeline_same_output(void) {
+    printf("test_pipeline_same_output\n");
+    if (!ffmpeg_available()) { printf("  [SKIP] ffmpeg absent\n"); return; }
+
+    const char *dir_a = "/tmp/vs_test_pipe_a";
+    const char *dir_b = "/tmp/vs_test_pipe_b";
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s && mkdir -p %s %s", dir_a, dir_b, dir_a, dir_b);
+    if (system(cmd) != 0) return;
+
+    if (!make_test_video("/tmp/vs_test_pipe_a/in.mp4", 300,
+        "-c:v libx264 -preset ultrafast -g 10 -keyint_min 10 -sc_threshold 0 -c:a aac -b:a 16k")) {
+        printf("  [SKIP] generation de la video impossible\n");
+        return;
+    }
+
+    setenv("SEGMENTER_PIPELINE", "0", 1);
+    SegResult ra = segment_video("/tmp/vs_test_pipe_a/in.mp4", dir_a, "/tmp/vs_test_pipe_a/index.m3u8",
+                                 "seg", ".ts", 2, 0);
+    setenv("SEGMENTER_PIPELINE", "1", 1);
+    SegResult rb = segment_video("/tmp/vs_test_pipe_a/in.mp4", dir_b, "/tmp/vs_test_pipe_b/index.m3u8",
+                                 "seg", ".ts", 2, 0);
+    unsetenv("SEGMENTER_PIPELINE");
+
+    TEST_ASSERT(ra == SEG_OK && rb == SEG_OK, "les deux modes reussissent");
+
+    // Meme playlist et memes segments, octet pour octet.
+    snprintf(cmd, sizeof(cmd),
+        "cmp -s %s/index.m3u8 %s/index.m3u8 && for f in %s/seg-*.ts; do cmp -s \"$f\" %s/$(basename \"$f\") || exit 1; done",
+        dir_a, dir_b, dir_a, dir_b);
+    TEST_ASSERT(system(cmd) == 0, "pipeline et lecture sequentielle produisent des fichiers identiques");
+
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir_a, dir_b);
+    if (system(cmd) != 0) { /* nettoyage best-effort */ }
+}
+
 static void test_segment_rejects_unsupported_codec(void) {
     printf("test_segment_rejects_unsupported_codec\n");
     if (!ffmpeg_available()) { printf("  [SKIP] ffmpeg absent\n"); return; }
@@ -417,6 +453,7 @@ int main(void) {
     test_input_io();
     test_segment_more_than_old_limit();
     test_segment_playlist_complete();
+    test_pipeline_same_output();
     test_segment_rejects_unsupported_codec();
 
     printf("\n=== Resultat : %d/%d tests reussis ===\n", tests_passed, tests_run);
