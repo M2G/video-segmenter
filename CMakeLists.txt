@@ -10,3 +10,12 @@ target_link_libraries(video_segmenter PRIVATE avformat avcodec avutil m)
 add_executable(test_video_segmenter test_video_segmenter.c)
 target_include_directories(test_video_segmenter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_video_segmenter PRIVATE avformat avcodec avutil m)
+
+# File d'attente entre threads + ses tests
+find_package(Threads REQUIRED)
+add_library(job_queue STATIC job_queue.c)
+target_include_directories(job_queue PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(job_queue PUBLIC Threads::Threads)
+
+add_executable(test_job_queue test_job_queue.c)
+target_link_libraries(test_job_queue PRIVATE job_queue)

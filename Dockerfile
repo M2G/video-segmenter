@@ -11,9 +11,9 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY CMakeLists.txt main.c video_segmenter.c video_segmenter.h test_video_segmenter.c ./
+COPY CMakeLists.txt main.c video_segmenter.c video_segmenter.h test_video_segmenter.c job_queue.c job_queue.h test_job_queue.c ./
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build --target video_segmenter
+    && cmake --build build --target video_segmenter test_job_queue
 
 
 FROM debian:bookworm-slim AS release
