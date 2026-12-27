@@ -3,7 +3,7 @@
 // Tests unitaires pour video_segmenter.c
 //
 // Compilation :
-//   gcc -Wall -Wextra -O0 -g test_video_segmenter.c -o test_video_segmenter \
+//   gcc -Wall -Wextra -O0 -g -I. test_video_segmenter.c -o test_video_segmenter \
 //       $(pkg-config --cflags --libs libavformat libavcodec libavutil) -lm
 //
 // Exécution :
@@ -12,9 +12,8 @@
 #include <stdio.h>
 #include <assert.h>
 
-#define main video_segmenter_main
+// Test "boîte blanche" : on inclut le .c pour atteindre aussi les fonctions static.
 #include "video_segmenter.c"
-#undef main
 
 // ---------------------------------------------------------------------------
 // Compteurs globaux de test

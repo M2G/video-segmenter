@@ -12,6 +12,8 @@
 #include "libavcodec/avcodec.h"
 #include "libavutil/mathematics.h"
 
+#include "video_segmenter.h"
+
 #define MAX_FILENAME_LENGTH 512
 #define INITIAL_SEGMENTS    256
 // En mode VOD (max_list_length == 0), la playlist n'est écrite qu'une fois, à la fin : un
@@ -28,13 +30,6 @@
 // (ex: 10.01s au lieu de 10.0s) ferait attendre la keyframe suivante,
 // produisant des segments trop longs (une sorte de curseur d'ajustement du temps).
 #define SEGMENT_DURATION_MARGIN 0.25
-#define MSG_SUCCESS "OK"
-#define MSG_FAILURE "Fail"
-
-typedef enum {
-    SEG_OK  =  0,
-    SEG_ERR = -1
-} SegResult;
 
 // @see https://github.com/catchorg/Catch2/issues/929#issuecomment-308663820
 // @see https://github.com/catchorg/Catch2/issues/929#issuecomment-308663820
@@ -253,7 +248,7 @@ static SegResult open_next_segment(
     return SEG_OK;
 }
 
-static SegResult segment_video(
+SegResult segment_video(
 const char *input_file,
 const char *base_dirpath,
 const char *output_idx_file,
@@ -468,46 +463,4 @@ int max_list_length) {
      if (ret == SEG_OK) printf("Segmentation finished successfully : %u segments created\n", num_segments);
 
     return ret;
-}
-
-int main (int argc, char *argv[]) {
-    if (argc < 7) {
-        fprintf(stderr, "Usage: %s <input> <output_dir> <index.m3u8> <base_name> <.ext> [segment_duration] [max_segments]\n", argv[0]);
-        return SEG_ERR;
-    }
-
-    const char *input_file = argv[1];
-    const char *output_dir = argv[2];
-    const char *idx_file = argv[3];
-    const char *base_name = argv[4];
-    const char *ext = argv[5];
-    int segment_duration = atoi(argv[6]);
-    int max_segments = argc > 7 ? atoi(argv[7]) : 0;
-
-    if (segment_duration <= 0) {
-        fprintf(stderr, "Erreur: La durée du segment doit être positive\n");
-        return SEG_ERR;
-    }
-    struct stat st = {0};
-    if (stat(output_dir, &st) == -1) {
-        if (mkdir(output_dir, 0755) != 0) {
-            fprintf(stderr, "Erreur: Impossible de créer '%s': %s\n", output_dir, strerror(errno));
-            return SEG_ERR;
-        }
-    }
-    printf("=== Segmentation vidéo ===\n");
-    printf("Entrée : %s\n", input_file);
-    printf("Sortie : %s/%s-*%s\n", output_dir, base_name, ext);
-    SegResult result = segment_video(
-        input_file,
-        output_dir,
-        idx_file,
-        base_name,
-        ext,
-        segment_duration,
-        max_segments);
-
-
-    printf("\n%s\n", result == SEG_OK ? MSG_SUCCESS : MSG_FAILURE);
-    return result;
 }

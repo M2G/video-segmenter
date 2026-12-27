@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY CMakeLists.txt video_segmenter.c test_video_segmenter.c ./
+COPY CMakeLists.txt main.c video_segmenter.c video_segmenter.h test_video_segmenter.c ./
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build --target video_segmenter
 
