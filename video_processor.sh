@@ -22,6 +22,8 @@ SEGMENT_DURATION="${SEGMENT_DURATION:-10}"
 MAX_SEGMENTS="${MAX_SEGMENTS:-0}"
 EXTENSION="${EXTENSION:-.ts}"
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
+# Nombre de segmentations simultanées (1 = une vidéo à la fois)
+MAX_PARALLEL="${MAX_PARALLEL:-2}"
 
 # Nettoyage automatique en mode watch : durée de conservation (jours) et fréquence (secondes)
 RETENTION_DAYS="${RETENTION_DAYS:-7}"
@@ -190,7 +192,7 @@ EOF
         log "Nombre de segments: $segments"
 
         t_done=$(now_ms)
-        log "Perf: $(awk -v b="$file_bytes" -v s="$((t_stable - t_start))" -v g="$((t_done - t_stable))" -v n="$segments" \
+        log "Perf: $filename | $(awk -v b="$file_bytes" -v s="$((t_stable - t_start))" -v g="$((t_done - t_stable))" -v n="$segments" \
             'BEGIN { mb = b / 1048576; sec = (g > 0 ? g : 1) / 1000;
                      printf "taille=%.0f Mo | stabilité=%d ms | segmentation=%d ms | débit=%.1f Mo/s | segments=%d", mb, s, g, mb / sec, n }')"
         return 0
@@ -205,24 +207,44 @@ process_all_videos() {
     local count=0
     local success=0
     local failed=0
+    local running=0
+    local rc
 
-    log "Recherche de vidéos à traiter dans: $WATCH_DIR"
+    # valeur invalide ou nulle : on retombe sur 1 (comportement d'origine)
+    case "$MAX_PARALLEL" in
+        ''|*[!0-9]*|0) MAX_PARALLEL=1 ;;
+    esac
 
-    shopt -s nocaseglob
-    for video in "$WATCH_DIR"/*.mp4; do
-        if [ ! -f "$video" ]; then
-            continue
+    log "Recherche de vidéos à traiter dans: $WATCH_DIR (parallélisme: $MAX_PARALLEL)"
+
+    shopt -s nocaseglob nullglob
+    local videos=("$WATCH_DIR"/*.mp4)
+    shopt -u nocaseglob nullglob
+
+    local video
+    for video in "${videos[@]}"; do
+        [ -f "$video" ] || continue
+
+        # pool plein : on attend qu'une segmentation se termine avant d'en lancer une autre
+        if [ "$running" -ge "$MAX_PARALLEL" ]; then
+            wait -n
+            rc=$?
+            running=$((running - 1))
+            if [ "$rc" -eq 0 ]; then success=$((success + 1)); else failed=$((failed + 1)); fi
         fi
 
         count=$((count + 1))
-
-        if process_video "$video"; then
-            success=$((success + 1))
-        else
-            failed=$((failed + 1))
-        fi
+        process_video "$video" &
+        running=$((running + 1))
     done
-    shopt -u nocaseglob
+
+    # attend les segmentations encore en cours
+    while [ "$running" -gt 0 ]; do
+        wait -n
+        rc=$?
+        running=$((running - 1))
+        if [ "$rc" -eq 0 ]; then success=$((success + 1)); else failed=$((failed + 1)); fi
+    done
 
     if [ $count -gt 0 ]; then
         log "========================================="
@@ -356,6 +378,7 @@ ENVIRONMENT VARIABLES:
   WATCH_DIR, OUTPUT_DIR, PROCESSING_DIR, DONE_DIR, ERROR_DIR
   LOG_FILE, LOCK_FILE, SEGMENTER
   SEGMENT_DURATION, MAX_SEGMENTS, EXTENSION, POLL_INTERVAL
+  MAX_PARALLEL (défaut 2) : segmentations simultanées
   RETENTION_DAYS (défaut 7), CLEANUP_INTERVAL (défaut 3600)
 
 EXEMPLES:
