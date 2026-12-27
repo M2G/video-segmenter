@@ -34,3 +34,10 @@ target_include_directories(processor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(test_processor test_processor.c)
 target_link_libraries(test_processor PRIVATE processor Threads::Threads)
+
+# Nettoyage des anciens fichiers + ses tests
+add_library(cleanup STATIC cleanup.c)
+target_include_directories(cleanup PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(test_cleanup test_cleanup.c)
+target_link_libraries(test_cleanup PRIVATE cleanup)
