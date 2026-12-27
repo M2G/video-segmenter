@@ -38,7 +38,7 @@ static void sleep_ms(int ms) {
 
 // Écrit une ligne datée dans le journal (et dans la copie). Une ligne = un seul fputs,
 // donc deux threads ne mélangent pas leurs lignes.
-static void plog(const ProcessorConfig *cfg, int is_error, const char *fmt, ...) {
+void processor_log(const ProcessorConfig *cfg, int is_error, const char *fmt, ...) {
     char msg[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -58,7 +58,7 @@ static void plog(const ProcessorConfig *cfg, int is_error, const char *fmt, ...)
     if (cfg->echo)     { fputs(line, cfg->echo);     fflush(cfg->echo); }
 }
 
-static int mkdir_p(const char *path) {
+int processor_mkdir_p(const char *path) {
     char tmp[PATH_MAX];
     size_t n = strlen(path);
     if (n == 0 || n >= sizeof(tmp)) return -1;
@@ -102,12 +102,12 @@ static const char *base_name(const char *path) {
 static void move_to_dir(const ProcessorConfig *cfg, const char *file, const char *dir) {
     char dest[PATH_MAX];
     if (join_path(dest, sizeof(dest), dir, base_name(file)) != 0) {
-        plog(cfg, 1, "Chemin trop long : %s/%s", dir, base_name(file));
+        processor_log(cfg, 1, "Chemin trop long : %s/%s", dir, base_name(file));
         return;
     }
     if (strcmp(file, dest) == 0) return;
     if (rename(file, dest) != 0) {
-        plog(cfg, 1, "Impossible de déplacer %s vers %s : %s", file, dir, strerror(errno));
+        processor_log(cfg, 1, "Impossible de déplacer %s vers %s : %s", file, dir, strerror(errno));
     }
 }
 
@@ -140,17 +140,17 @@ static int wait_stable(const ProcessorConfig *cfg, const char *path) {
 
     for (int attempt = 0; attempt <= STABILITY_MAX_ATTEMPTS; attempt++) {
         if (access(path, F_OK) != 0) {
-            plog(cfg, 0, "Fichier introuvable: %s", path);
+            processor_log(cfg, 0, "Fichier introuvable: %s", path);
             return -1;
         }
         long long size1 = file_size(path);
         sleep_ms(wait_ms);
         long long size2 = file_size(path);
-        plog(cfg, 0, "Vérification stabilité: taille1=%lld, taille2=%lld", size1, size2);
+        processor_log(cfg, 0, "Vérification stabilité: taille1=%lld, taille2=%lld", size1, size2);
 
         if (size1 == size2 && size1 > 0) return 0;
         if (attempt < STABILITY_MAX_ATTEMPTS) {
-            plog(cfg, 0, "Tentative %d/%d - Fichier potentiellement en cours d'écriture, attente...",
+            processor_log(cfg, 0, "Tentative %d/%d - Fichier potentiellement en cours d'écriture, attente...",
                  attempt + 1, STABILITY_MAX_ATTEMPTS);
         }
     }
@@ -233,10 +233,10 @@ static RunStatus run_segmenter(const ProcessorConfig *cfg, char *const argv[],
 // ---------------------------------------------------------------------------
 
 int processor_prepare(const ProcessorConfig *cfg) {
-    if (mkdir_p(cfg->output_dir) != 0) return -1;
-    if (mkdir_p(cfg->processing_dir) != 0) return -1;
-    if (mkdir_p(cfg->done_dir) != 0) return -1;
-    if (mkdir_p(cfg->error_dir) != 0) return -1;
+    if (processor_mkdir_p(cfg->output_dir) != 0) return -1;
+    if (processor_mkdir_p(cfg->processing_dir) != 0) return -1;
+    if (processor_mkdir_p(cfg->done_dir) != 0) return -1;
+    if (processor_mkdir_p(cfg->error_dir) != 0) return -1;
     return 0;
 }
 
@@ -249,18 +249,18 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
     char name[NAME_MAX + 1];
     strip_mp4(filename, name, sizeof(name));
 
-    plog(cfg, 0, "=========================================");
-    plog(cfg, 0, "Traitement: %s", filename);
-    plog(cfg, 0, "=========================================");
+    processor_log(cfg, 0, "=========================================");
+    processor_log(cfg, 0, "Traitement: %s", filename);
+    processor_log(cfg, 0, "=========================================");
 
     // 1. vers processing/ (déjà dedans : rien à faire)
     char processing_file[PATH_MAX];
     if (join_path(processing_file, sizeof(processing_file), cfg->processing_dir, filename) != 0) {
-        plog(cfg, 1, "Chemin trop long : %s/%s", cfg->processing_dir, filename);
+        processor_log(cfg, 1, "Chemin trop long : %s/%s", cfg->processing_dir, filename);
         return -1;
     }
     if (strcmp(input_path, processing_file) != 0 && rename(input_path, processing_file) != 0) {
-        plog(cfg, 1, "Impossible de déplacer le fichier vers processing : %s", strerror(errno));
+        processor_log(cfg, 1, "Impossible de déplacer le fichier vers processing : %s", strerror(errno));
         return -1;
     }
 
@@ -269,15 +269,15 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
 
     // 2. stabilité
     if (!cfg->stability_check && result->bytes > 0) {
-        plog(cfg, 0, "Contrôle de stabilité désactivé");
+        processor_log(cfg, 0, "Contrôle de stabilité désactivé");
     } else {
-        plog(cfg, 0, "Vérification de la stabilité du fichier...");
+        processor_log(cfg, 0, "Vérification de la stabilité du fichier...");
         if (wait_stable(cfg, processing_file) != 0) {
-            plog(cfg, 1, "Le fichier n'est pas stable : %s", filename);
+            processor_log(cfg, 1, "Le fichier n'est pas stable : %s", filename);
             move_to_dir(cfg, processing_file, cfg->error_dir);
             return -1;
         }
-        plog(cfg, 0, "Fichier stable, début du traitement");
+        processor_log(cfg, 0, "Fichier stable, début du traitement");
         result->bytes = file_size(processing_file);
     }
     long long t_stable = now_ms();
@@ -289,13 +289,13 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
     snprintf(index_name, sizeof(index_name), "%s.m3u8", name);
     if (join_path(output_subdir, sizeof(output_subdir), cfg->output_dir, name) != 0 ||
         join_path(index_file, sizeof(index_file), output_subdir, index_name) != 0) {
-        plog(cfg, 1, "Chemin de sortie trop long pour %s", filename);
+        processor_log(cfg, 1, "Chemin de sortie trop long pour %s", filename);
         move_to_dir(cfg, processing_file, cfg->error_dir);
         return -1;
     }
 
-    if (mkdir_p(output_subdir) != 0) {
-        plog(cfg, 1, "Impossible de créer %s : %s", output_subdir, strerror(errno));
+    if (processor_mkdir_p(output_subdir) != 0) {
+        processor_log(cfg, 1, "Impossible de créer %s : %s", output_subdir, strerror(errno));
         move_to_dir(cfg, processing_file, cfg->error_dir);
         return -1;
     }
@@ -308,8 +308,8 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
     char *argv[] = { (char *)cfg->segmenter_path, processing_file, output_subdir, index_file,
                      "segment", (char *)ext, duration, max_segments, NULL };
 
-    plog(cfg, 0, "Lancement de la segmentation...");
-    plog(cfg, 0, "Commande: %s \"%s\" \"%s\" \"%s\" \"segment\" \"%s\" \"%s\" \"%s\"",
+    processor_log(cfg, 0, "Lancement de la segmentation...");
+    processor_log(cfg, 0, "Commande: %s \"%s\" \"%s\" \"%s\" \"segment\" \"%s\" \"%s\" \"%s\"",
          cfg->segmenter_path, processing_file, output_subdir, index_file, ext, duration, max_segments);
 
     char detail[256] = "";
@@ -318,13 +318,13 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
     result->segment_ms = (int)(t_done - t_stable);
 
     if (st != RUN_OK) {
-        plog(cfg, 1, "Échec de la segmentation: %s (%s)", filename, detail);
+        processor_log(cfg, 1, "Échec de la segmentation: %s (%s)", filename, detail);
         move_to_dir(cfg, processing_file, cfg->error_dir);
         return -1;
     }
 
     // 4. succès
-    plog(cfg, 0, "Segmentation réussie: %s", filename);
+    processor_log(cfg, 0, "Segmentation réussie: %s", filename);
     move_to_dir(cfg, processing_file, cfg->done_dir);
 
     char info_path[PATH_MAX];
@@ -342,12 +342,12 @@ int processor_process(const ProcessorConfig *cfg, const char *input_path, Proces
     }
 
     result->segments = count_segments(output_subdir, ext);
-    plog(cfg, 0, "Fichiers générés dans: %s", output_subdir);
-    plog(cfg, 0, "Nombre de segments: %d", result->segments);
+    processor_log(cfg, 0, "Fichiers générés dans: %s", output_subdir);
+    processor_log(cfg, 0, "Nombre de segments: %d", result->segments);
 
     double mb = (double)result->bytes / 1048576.0;
     double sec = (result->segment_ms > 0 ? result->segment_ms : 1) / 1000.0;
-    plog(cfg, 0, "Perf: %s | taille=%.0f Mo | stabilité=%d ms | segmentation=%d ms | débit=%.1f Mo/s | segments=%d",
+    processor_log(cfg, 0, "Perf: %s | taille=%.0f Mo | stabilité=%d ms | segmentation=%d ms | débit=%.1f Mo/s | segments=%d",
          filename, mb, result->stability_ms, result->segment_ms, mb / sec, result->segments);
     return 0;
 }

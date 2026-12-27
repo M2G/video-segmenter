@@ -44,6 +44,14 @@ typedef struct {
     int       segments;            // nombre de segments produits
 } ProcessResult;
 
+// Écrit une ligne datée dans le journal (et dans la copie). Une ligne = un seul fputs.
+// is_error : la ligne commence par "ERROR: ".
+void processor_log(const ProcessorConfig *cfg, int is_error, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+// Crée un dossier et ses parents (comme mkdir -p). 0 ou -1.
+int processor_mkdir_p(const char *path);
+
 // Crée processing_dir, done_dir, error_dir et output_dir s'ils n'existent pas. 0 ou -1.
 int processor_prepare(const ProcessorConfig *cfg);
 

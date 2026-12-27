@@ -41,3 +41,13 @@ target_include_directories(cleanup PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(test_cleanup test_cleanup.c)
 target_link_libraries(test_cleanup PRIVATE cleanup)
+
+# Service : watcher + file + workers + nettoyage + arrêt propre, et le programme video_service
+add_library(service STATIC service.c)
+target_link_libraries(service PUBLIC processor watcher job_queue cleanup Threads::Threads)
+
+add_executable(video_service service_main.c)
+target_link_libraries(video_service PRIVATE service)
+
+add_executable(test_service test_service.c)
+target_link_libraries(test_service PRIVATE service)
