@@ -27,3 +27,10 @@ target_link_libraries(watcher PUBLIC job_queue)
 
 add_executable(test_watcher test_watcher.c)
 target_link_libraries(test_watcher PRIVATE watcher)
+
+# Traitement d'une vidéo dans un sous-processus + ses tests
+add_library(processor STATIC processor.c)
+target_include_directories(processor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(test_processor test_processor.c)
+target_link_libraries(test_processor PRIVATE processor Threads::Threads)
