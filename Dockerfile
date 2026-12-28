@@ -19,9 +19,6 @@ RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
 FROM debian:bookworm-slim AS release
 
 RUN apt-get update && apt-get install -y \
-    bash \
-    ffmpeg \
-    inotify-tools \
     libavcodec59 \
     libavformat59 \
     libavutil57 \
@@ -32,8 +29,7 @@ WORKDIR /app
 
 COPY --from=builder /src/build/video_segmenter /app/usr/local/bin/video_segmenter
 COPY --from=builder /src/build/video_service /app/video_service
-COPY video_processor.sh /app/video_processor.sh
 
-RUN chmod +x /app/video_processor.sh /app/video_service /app/usr/local/bin/video_segmenter
+RUN chmod +x /app/video_service /app/usr/local/bin/video_segmenter
 
-ENTRYPOINT ["/app/video_processor.sh", "watch"]
+ENTRYPOINT ["/app/video_service", "watch"]
