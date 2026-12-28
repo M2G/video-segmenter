@@ -24,6 +24,8 @@ EXTENSION="${EXTENSION:-.ts}"
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
 # Nombre de segmentations simultanées (1 = une vidéo à la fois)
 MAX_PARALLEL="${MAX_PARALLEL:-2}"
+# 0 : pas de contrôle de stabilité (fichiers déposés par renommage atomique, comme le backend)
+STABILITY_CHECK="${STABILITY_CHECK:-1}"
 
 # Nettoyage automatique en mode watch : durée de conservation (jours) et fréquence (secondes)
 RETENTION_DAYS="${RETENTION_DAYS:-7}"
@@ -144,7 +146,9 @@ process_video() {
 
     # Un renommage dans le dossier (moved_to) est atomique : le fichier est complet, le
     # contrôle est inutile. Un fichier vide passe quand même par la vérification.
-    if [ -n "$READY_FILE" ] && [ "$filename" = "$READY_FILE" ] && [ "$file_bytes" -gt 0 ]; then
+    if [ "$STABILITY_CHECK" = "0" ] && [ "$file_bytes" -gt 0 ]; then
+        log "Contrôle de stabilité désactivé (STABILITY_CHECK=0)"
+    elif [ -n "$READY_FILE" ] && [ "$filename" = "$READY_FILE" ] && [ "$file_bytes" -gt 0 ]; then
         log "Fichier renommé dans le dossier (complet), pas de contrôle de stabilité"
     else
         log "Vérification de la stabilité du fichier..."
