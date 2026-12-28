@@ -7,12 +7,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libavutil/mathematics.h"
 
 #include "video_segmenter.h"
+#include "pkt_queue.h"
 
 #define MAX_FILENAME_LENGTH 512
 #define INITIAL_SEGMENTS    256
@@ -248,6 +250,45 @@ static SegResult open_next_segment(
     return SEG_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Mode pipeline : un thread lit les paquets (av_read_frame), le thread principal les écrit
+// ---------------------------------------------------------------------------
+
+#define PIPELINE_MAX_PACKETS 512
+#define PIPELINE_MAX_BYTES   (32u * 1024 * 1024)
+
+typedef struct {
+    AVFormatContext *ctx;
+    PktQueue        *queue;
+    int              video_idx;
+    int              audio_idx;   // -1 si pas d'audio
+} ReaderArg;
+
+// Thread lecteur : ne garde que les flux utiles (les autres seraient ignorés plus loin).
+static void *reader_main(void *arg) {
+    ReaderArg *a = arg;
+    AVPacket *pkt = av_packet_alloc();
+    if (pkt) {
+        while (av_read_frame(a->ctx, pkt) >= 0) {
+            if (pkt->stream_index != a->video_idx && pkt->stream_index != a->audio_idx) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            if (pkt_queue_push(a->queue, pkt) != 0) break;   // l'écrivain s'est arrêté
+        }
+        av_packet_free(&pkt);
+    }
+    pkt_queue_close(a->queue);
+    return NULL;
+}
+
+// Source de paquets de la boucle d'écriture : la file (pipeline) ou le fichier (direct).
+// Retourne >= 0 si un paquet a été lu, < 0 à la fin.
+static int next_packet(AVFormatContext *ctx, PktQueue *queue, AVPacket *pkt) {
+    if (queue) return pkt_queue_pop(queue, pkt) == 1 ? 0 : -1;
+    return av_read_frame(ctx, pkt);
+}
+
 SegResult segment_video(
 const char *input_file,
 const char *base_dirpath,
@@ -256,6 +297,19 @@ const char *base_file_name,
 const char *base_file_ext,
 int segment_length,
 int max_list_length) {
+    return segment_video_opts(input_file, base_dirpath, output_idx_file, base_file_name,
+                              base_file_ext, segment_length, max_list_length, NULL);
+}
+
+SegResult segment_video_opts(
+const char *input_file,
+const char *base_dirpath,
+const char *output_idx_file,
+const char *base_file_name,
+const char *base_file_ext,
+int segment_length,
+int max_list_length,
+const SegOptions *opts) {
     AVFormatContext *input_ctx = NULL;
     AVFormatContext *output_ctx = NULL;
     AVPacket *pkt = NULL;
@@ -279,6 +333,14 @@ int max_list_length) {
     int output_video_idx = -1;
     int output_audio_idx = -1;
     int wait_first_keyframe = 1;
+
+    // mode pipeline
+    PktQueue *pq = NULL;
+    pthread_t reader_thread;
+    int reader_started = 0;
+    ReaderArg reader_arg;
+    AVRational in_video_tb = {0, 1};
+    AVRational in_audio_tb = {0, 1};
 
     snprintf(tmp_idx_file, MAX_FILENAME_LENGTH, "%s.tmp", output_idx_file);
 
@@ -312,6 +374,9 @@ int max_list_length) {
                   avcodec_get_name(aid));
         }
     }
+    // Bases de temps copiées maintenant : en mode pipeline le lecteur utilise le contexte d'entrée
+    in_video_tb = input_ctx->streams[input_video_idx]->time_base;
+    if (input_audio_idx >= 0) in_audio_tb = input_ctx->streams[input_audio_idx]->time_base;
     printf("Flux vidéo : idx %d\n", input_video_idx);
     if (input_audio_idx >= 0) printf("Flux audio : idx %d\n", input_audio_idx);
 
@@ -341,7 +406,20 @@ int max_list_length) {
     pkt = av_packet_alloc();
     CHECK(!pkt, "Impossible d'allouer AVPacket");
 
-    while (av_read_frame(input_ctx, pkt) >= 0) {
+    if (opts && opts->pipeline) {
+        pq = pkt_queue_create(PIPELINE_MAX_PACKETS, PIPELINE_MAX_BYTES);
+        reader_arg = (ReaderArg){ input_ctx, pq, input_video_idx, input_audio_idx };
+        if (pq && pthread_create(&reader_thread, NULL, reader_main, &reader_arg) == 0) {
+            reader_started = 1;
+            printf("Mode pipeline : thread de lecture actif\n");
+        } else {
+            fprintf(stderr, "Avertissement : pipeline indisponible, lecture directe\n");
+            pkt_queue_destroy(pq);
+            pq = NULL;
+        }
+    }
+
+    while (next_packet(input_ctx, pq, pkt) >= 0) {
         int is_keyframe = 0;
         int orginal_stream_idx = pkt->stream_index;
 
@@ -418,11 +496,11 @@ int max_list_length) {
         }
 
         // Rescale timestamp : base tempo. input to output
-        AVStream *in_stream = input_ctx->streams[orginal_stream_idx];
+        AVRational in_tb = orginal_stream_idx == input_video_idx ? in_video_tb : in_audio_tb;
         AVStream *out_stream = output_ctx->streams[pkt->stream_index];
-        pkt->pts = av_rescale_q_rnd(pkt->pts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->dts = av_rescale_q_rnd(pkt->dts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->duration = av_rescale_q(pkt->duration, in_stream->time_base, out_stream->time_base);
+        pkt->pts = av_rescale_q_rnd(pkt->pts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        pkt->dts = av_rescale_q_rnd(pkt->dts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        pkt->duration = av_rescale_q(pkt->duration, in_tb, out_stream->time_base);
         pkt->pos = -1;
 
         // erreur fatal, stop and do not continue
@@ -452,6 +530,12 @@ int max_list_length) {
              list_offset, base_file_name, base_file_ext, max_duration, 1);
     }
     cleanup:
+    // le lecteur utilise le contexte d'entrée : il doit être arrêté avant de le fermer
+    if (reader_started) {
+        pkt_queue_abort(pq);
+        pthread_join(reader_thread, NULL);
+    }
+    pkt_queue_destroy(pq);
     free(durations);
      if (pkt) av_packet_free(&pkt);
     if (output_ctx) {

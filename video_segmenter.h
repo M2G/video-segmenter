@@ -29,4 +29,22 @@ SegResult segment_video(
     int segment_length,
     int max_list_length);
 
+// Options facultatives.
+typedef struct {
+    int pipeline;   // 1 : un thread lit le fichier pendant que le thread principal écrit les segments
+                    //     (utile si la lecture et l'écriture sont lentes et sur des disques différents) ;
+                    // 0 : lecture et écriture dans le même thread (par défaut)
+} SegOptions;
+
+// Comme segment_video(), avec des options ('opts' peut être NULL).
+SegResult segment_video_opts(
+    const char *input_file,
+    const char *base_dirpath,
+    const char *output_idx_file,
+    const char *base_file_name,
+    const char *base_file_ext,
+    int segment_length,
+    int max_list_length,
+    const SegOptions *opts);
+
 #endif

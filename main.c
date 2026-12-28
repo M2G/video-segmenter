@@ -40,14 +40,19 @@ int main (int argc, char *argv[]) {
     printf("=== Segmentation vidéo ===\n");
     printf("Entrée : %s\n", input_file);
     printf("Sortie : %s/%s-*%s\n", output_dir, base_name, ext);
-    SegResult result = segment_video(
+    // SEGMENTER_PIPELINE=1 : thread de lecture séparé du thread d'écriture
+    const char *pipeline_env = getenv("SEGMENTER_PIPELINE");
+    SegOptions opts = { .pipeline = pipeline_env && strcmp(pipeline_env, "1") == 0 };
+
+    SegResult result = segment_video_opts(
         input_file,
         output_dir,
         idx_file,
         base_name,
         ext,
         segment_duration,
-        max_segments);
+        max_segments,
+        &opts);
 
 
     printf("\n%s\n", result == SEG_OK ? MSG_SUCCESS : MSG_FAILURE);
