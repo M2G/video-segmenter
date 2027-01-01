@@ -41,9 +41,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libavutil57 \
     && rm -rf /var/lib/apt/lists/*
 
+# Même utilisateur (10001) que le backend Java : les fichiers de ./data ont le même propriétaire.
+# /app/tmp et /app/var reçoivent les dossiers de travail et le journal par défaut.
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --no-create-home app \
+    && mkdir -p /app/tmp /app/var \
+    && chown -R app:app /app
+
 WORKDIR /app
 
 COPY --from=builder /src/build/video_segmenter /app/usr/local/bin/video_segmenter
 COPY --from=builder /src/build/video_service /app/video_service
+
+USER app
 
 ENTRYPOINT ["/app/video_service", "watch"]
