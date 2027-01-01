@@ -2,12 +2,8 @@
 //
 // Tests unitaires pour video_segmenter.c
 //
-// Compilation :
-//   gcc -Wall -Wextra -O0 -g -I. test_video_segmenter.c -o test_video_segmenter \
-//       $(pkg-config --cflags --libs libavformat libavcodec libavutil) -lm
-//
-// Exécution :
-//   ./test_video_segmenter
+// Compilation et exécution (avec tous les autres tests) :
+//   cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure
 
 #include <stdio.h>
 #include <assert.h>
@@ -67,6 +63,18 @@ static int file_exists(const char *path) {
         }                                                          \
     } while (0)
 
+// write_index_file prend maintenant la configuration et la playlist : on les construit ici
+// pour garder les tests lisibles.
+static SegResult test_write_index(const char *index, const char *tmp_index, unsigned int count,
+                                  const double *durations, unsigned int offset, const char *prefix,
+                                  const char *ext, unsigned int max_duration, int islast) {
+    SegParams p = { .name = prefix, .ext = ext, .index = index };
+    snprintf(p.tmp_index, sizeof(p.tmp_index), "%s", tmp_index);
+    Playlist pl = { .durations = (double *)durations, .count = count,
+                    .max_duration = max_duration, .offset = offset };
+    return write_index_file(&p, &pl, islast);
+}
+
 // ---------------------------------------------------------------------------
 // Test 1 - Cas normal : plusieurs segments, islast=0
 // ---------------------------------------------------------------------------
@@ -78,7 +86,7 @@ static void test_write_index_basic(void) {
     const char *tmp_path   = "/tmp/test_index.m3u8.tmp";
     double durations[3] = {10.0, 9.0, 11.0};
 
-    SegResult ret = write_index_file(
+    SegResult ret = test_write_index(
         index_path, tmp_path,
         3, durations,
         1,                  // offset
@@ -119,7 +127,7 @@ static void test_write_index_islast_true(void) {
     const char *tmp_path   = "/tmp/test_index_last.m3u8.tmp";
     double durations[1] = {5.0};
 
-    SegResult ret = write_index_file(
+    SegResult ret = test_write_index(
         index_path, tmp_path,
         1, durations,
         1, "segment", ".ts",
@@ -151,7 +159,7 @@ static void test_write_index_islast_false(void) {
     const char *tmp_path   = "/tmp/test_index_notlast.m3u8.tmp";
     double durations[1] = {5.0};
 
-    SegResult ret = write_index_file(
+    SegResult ret = test_write_index(
         index_path, tmp_path,
         1, durations,
         1, "segment", ".ts",
@@ -187,7 +195,7 @@ static void test_write_index_empty(void) {
     unlink(index_path);
     unlink(tmp_path);
 
-    SegResult ret = write_index_file(
+    SegResult ret = test_write_index(
         index_path, tmp_path,
         0,  // num_segments = 0
         durations,
@@ -213,7 +221,7 @@ static void test_write_index_rename_cleanup(void) {
     unlink(index_path);
     unlink(tmp_path);
 
-    write_index_file(index_path, tmp_path, 1, durations, 1, "segment", ".ts", 7, 0);
+    test_write_index(index_path, tmp_path, 1, durations, 1, "segment", ".ts", 7, 0);
 
     TEST_ASSERT(file_exists(index_path), "index.m3u8 existe apres rename");
     TEST_ASSERT(!file_exists(tmp_path), "le .tmp n'existe plus apres rename");

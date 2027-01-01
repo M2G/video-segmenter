@@ -1,35 +1,18 @@
-HELP.md
-target/
-.mvn/wrapper/maven-wrapper.jar
-!**/src/main/**/target/
-!**/src/test/**/target/
-
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-
-### IntelliJ IDEA ###
-.idea
-*.iws
-*.iml
-*.ipr
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
+# Builds
 build/
-!**/src/main/**/build/
-!**/src/test/**/build/
+build-*/
+cmake-build-*/
+*.dSYM/
+test_video_segmenter
+*.o
+*.a
 
-### VS Code ###
+# Données locales et vidéos de test
+tmp/
+var/
+*.mp4
+
+# IDE et système
+.idea/
 .vscode/
-
-redis-data
+.DS_Store

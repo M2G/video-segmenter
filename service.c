@@ -234,149 +234,221 @@ static int enqueue_dir(const char *dir, JobQueue *q) {
     return n > 0 ? n : 0;
 }
 
-ServiceResult service_run(const ServiceConfig *cfg, ServiceMode mode, ServiceStats *stats_out) {
-    ServiceStats local;
-    if (!stats_out) stats_out = &local;
-    memset(stats_out, 0, sizeof(*stats_out));
+// Tout ce que service_run() crée et doit défaire : regroupé pour que chaque étape
+// puisse s'arrêter net et que teardown() libère ce qui existe, rien de plus.
+typedef struct {
+    Ctx        ctx;
+    pthread_t *workers;
+    int        n_workers;
+    pthread_t  cleanup_thread;
+    int        cleanup_started;
+    int        signal_started;
+} Runtime;
 
-    if (!cfg || !valid_config(cfg)) return SERVICE_ERROR;
+// Crée les dossiers de travail et prend le verrou d'instance unique.
+static ServiceResult prepare_and_lock(const ServiceConfig *cfg, int *lock_fd) {
     const ProcessorConfig *pc = &cfg->proc;
 
-    // --- dossiers et verrou
     if (processor_prepare(pc) != 0 || processor_mkdir_p(cfg->watch_dir) != 0 ||
         make_parent_dir(cfg->lock_path) != 0) {
         processor_log(pc, 1, "Impossible de créer les dossiers de travail");
         return SERVICE_ERROR;
     }
 
-    int lock_fd = acquire_lock(cfg->lock_path);
-    if (lock_fd == -2) {
+    *lock_fd = acquire_lock(cfg->lock_path);
+    if (*lock_fd == -2) {
         processor_log(pc, 1, "Une autre instance est déjà en cours (verrou %s)", cfg->lock_path);
         return SERVICE_LOCKED;
     }
-    if (lock_fd < 0) {
+    if (*lock_fd < 0) {
         processor_log(pc, 1, "Impossible de prendre le verrou %s : %s", cfg->lock_path, strerror(errno));
         return SERVICE_ERROR;
     }
+    return SERVICE_OK;
+}
 
-    // --- les signaux sont bloqués dans ce thread et ceux qu'il crée ; un thread dédié les attend
-    sigset_t block, old_mask;
+// Les signaux sont bloqués dans ce thread et ceux qu'il crée ; un thread dédié les attend.
+static void block_signals(sigset_t *old_mask) {
+    sigset_t block;
     sigemptyset(&block);
     sigaddset(&block, SIGTERM);
     sigaddset(&block, SIGINT);
     sigaddset(&block, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &block, &old_mask);
+    pthread_sigmask(SIG_BLOCK, &block, old_mask);
+}
 
-    ServiceResult result = SERVICE_ERROR;
-    Ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.cfg = cfg;
-    atomic_init(&ctx.stopping, 0);
-    atomic_init(&ctx.processed, 0);
-    atomic_init(&ctx.failed, 0);
-
-    pthread_t *workers = NULL;
-    int n_workers = 0;
-    int cleanup_started = 0, signal_started = 0;
-    pthread_t cleanup_thread;
+static void ctx_init(Ctx *ctx, const ServiceConfig *cfg) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->cfg = cfg;
+    atomic_init(&ctx->stopping, 0);
+    atomic_init(&ctx->processed, 0);
+    atomic_init(&ctx->failed, 0);
 
     pthread_condattr_t ca;
     pthread_condattr_init(&ca);
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_mutex_init(&ctx.lock, NULL);
-    pthread_cond_init(&ctx.cv, &ca);
+    pthread_mutex_init(&ctx->lock, NULL);
+    pthread_cond_init(&ctx->cv, &ca);
     pthread_condattr_destroy(&ca);
+}
 
-    ctx.queue = job_queue_create(cfg->queue_capacity > 0 ? (size_t)cfg->queue_capacity : DEFAULT_QUEUE_CAPACITY);
-    ctx.inflight_cap = cfg->max_parallel;
-    ctx.inflight = calloc((size_t)ctx.inflight_cap, sizeof(*ctx.inflight));
-    workers = calloc((size_t)cfg->max_parallel, sizeof(*workers));
-    if (!ctx.queue || !ctx.inflight || !workers) {
-        processor_log(pc, 1, "Mémoire insuffisante");
-        goto teardown;
+// Alloue la file, le suivi des traitements en cours et les threads workers. 0 si tout est prêt.
+static int alloc_resources(Runtime *rt) {
+    const ServiceConfig *cfg = rt->ctx.cfg;
+    size_t capacity = cfg->queue_capacity > 0 ? (size_t)cfg->queue_capacity : DEFAULT_QUEUE_CAPACITY;
+
+    rt->ctx.queue = job_queue_create(capacity);
+    rt->ctx.inflight_cap = cfg->max_parallel;
+    rt->ctx.inflight = calloc((size_t)rt->ctx.inflight_cap, sizeof(*rt->ctx.inflight));
+    rt->workers = calloc((size_t)cfg->max_parallel, sizeof(*rt->workers));
+    if (!rt->ctx.queue || !rt->ctx.inflight || !rt->workers) {
+        processor_log(&cfg->proc, 1, "Mémoire insuffisante");
+        return -1;
     }
+    return 0;
+}
+
+static int start_workers(Runtime *rt) {
+    for (int i = 0; i < rt->ctx.cfg->max_parallel; i++) {
+        if (pthread_create(&rt->workers[rt->n_workers], NULL, worker_main, &rt->ctx) == 0) rt->n_workers++;
+    }
+    if (rt->n_workers == 0) {
+        processor_log(&rt->ctx.cfg->proc, 1, "Impossible de démarrer les workers");
+        stop_all(&rt->ctx);
+        return -1;
+    }
+    return 0;
+}
+
+// Démarre le watcher (mode surveillance), le thread des signaux, les workers et le nettoyage.
+static int start_threads(Runtime *rt, ServiceMode mode) {
+    const ServiceConfig *cfg = rt->ctx.cfg;
+    const ProcessorConfig *pc = &cfg->proc;
 
     if (mode == SERVICE_WATCH) {
-        ctx.watcher = watcher_create(cfg->watch_dir, ctx.queue, cfg->rescan_ms);
-        if (!ctx.watcher) {
+        rt->ctx.watcher = watcher_create(cfg->watch_dir, rt->ctx.queue, cfg->rescan_ms);
+        if (!rt->ctx.watcher) {
             processor_log(pc, 1, "Impossible de surveiller %s (inotify)", cfg->watch_dir);
-            goto teardown;
+            return -1;
         }
     }
 
-    if (pthread_create(&ctx.signal_thread, NULL, signal_main, &ctx) != 0) {
+    if (pthread_create(&rt->ctx.signal_thread, NULL, signal_main, &rt->ctx) != 0) {
         processor_log(pc, 1, "Impossible de démarrer le thread des signaux");
-        goto teardown;
+        return -1;
     }
-    signal_started = 1;
-    atomic_store(&g_ctx, &ctx);
+    rt->signal_started = 1;
+    atomic_store(&g_ctx, &rt->ctx);
 
     processor_log(pc, 0, "Service démarré (%s) : %d worker(s), dossier %s",
                   mode == SERVICE_WATCH ? "surveillance" : "une seule passe", cfg->max_parallel, cfg->watch_dir);
 
-    for (int i = 0; i < cfg->max_parallel; i++) {
-        if (pthread_create(&workers[n_workers], NULL, worker_main, &ctx) == 0) n_workers++;
-    }
-    if (n_workers == 0) {
-        processor_log(pc, 1, "Impossible de démarrer les workers");
-        stop_all(&ctx);
-        goto teardown;
-    }
+    if (start_workers(rt) != 0) return -1;
 
     if (mode == SERVICE_WATCH && cfg->retention_days > 0) {
-        cleanup_started = pthread_create(&cleanup_thread, NULL, cleanup_main, &ctx) == 0;
+        rt->cleanup_started = pthread_create(&rt->cleanup_thread, NULL, cleanup_main, &rt->ctx) == 0;
     }
+    return 0;
+}
 
-    // --- reprise : vidéos restées dans processing/, puis dossier surveillé
-    int recovered = enqueue_dir(pc->processing_dir, ctx.queue);
+// Reprise des vidéos restées dans processing/, puis traitement du dossier surveillé.
+static ServiceResult process_inputs(Runtime *rt, ServiceMode mode) {
+    const ServiceConfig *cfg = rt->ctx.cfg;
+    const ProcessorConfig *pc = &cfg->proc;
+    Ctx *ctx = &rt->ctx;
+
+    int recovered = enqueue_dir(pc->processing_dir, ctx->queue);
     if (recovered > 0) processor_log(pc, 0, "Reprise de %d vidéo(s) restée(s) dans processing/", recovered);
 
-    result = SERVICE_OK;
-    if (mode == SERVICE_WATCH) {
-        watcher_scan(ctx.watcher);
-        if (watcher_run(ctx.watcher) < 0) {
-            processor_log(pc, 1, "La surveillance du dossier s'est arrêtée sur une erreur");
-            result = SERVICE_ERROR;
-        }
-        stop_all(&ctx);
-    } else {
-        enqueue_dir(cfg->watch_dir, ctx.queue);
-        job_queue_close(ctx.queue);              // les workers vident la file, puis s'arrêtent
+    if (mode == SERVICE_ONCE) {
+        enqueue_dir(cfg->watch_dir, ctx->queue);
+        job_queue_close(ctx->queue);              // les workers vident la file, puis s'arrêtent
+        return SERVICE_OK;
     }
 
-teardown:
-    if (ctx.queue) job_queue_close(ctx.queue);   // dans tous les cas, plus rien ne sera ajouté
+    ServiceResult result = SERVICE_OK;
+    watcher_scan(ctx->watcher);
+    if (watcher_run(ctx->watcher) < 0) {
+        processor_log(pc, 1, "La surveillance du dossier s'est arrêtée sur une erreur");
+        result = SERVICE_ERROR;
+    }
+    stop_all(ctx);
+    return result;
+}
+
+// Arrête et attend tous les threads, dans l'ordre : workers, nettoyage, signaux.
+static void join_threads(Runtime *rt) {
+    Ctx *ctx = &rt->ctx;
+
+    for (int i = 0; i < rt->n_workers; i++) pthread_join(rt->workers[i], NULL);
+
+    pthread_mutex_lock(&ctx->lock);
+    ctx->stopped = 1;
+    pthread_cond_broadcast(&ctx->cv);
+    pthread_mutex_unlock(&ctx->lock);
+    if (rt->cleanup_started) pthread_join(rt->cleanup_thread, NULL);
+
+    if (rt->signal_started) {
+        pthread_kill(ctx->signal_thread, SIGUSR1);   // le réveille s'il attend encore
+        pthread_join(ctx->signal_thread, NULL);
+    }
+}
+
+static void free_resources(Runtime *rt) {
+    Ctx *ctx = &rt->ctx;
+
+    watcher_destroy(ctx->watcher);
+    job_queue_destroy(ctx->queue);
+    if (ctx->inflight) {
+        for (int i = 0; i < ctx->inflight_cap; i++) free(ctx->inflight[i]);
+        free(ctx->inflight);
+    }
+    free(rt->workers);
+    pthread_cond_destroy(&ctx->cv);
+    pthread_mutex_destroy(&ctx->lock);
+}
+
+// Arrêt complet : plus rien n'est ajouté, threads terminés, statistiques relevées, ressources libérées.
+static ServiceResult teardown(Runtime *rt, ServiceMode mode, ServiceResult result, ServiceStats *stats) {
+    if (rt->ctx.queue) job_queue_close(rt->ctx.queue);   // dans tous les cas, plus rien ne sera ajouté
     atomic_store(&g_ctx, NULL);
+    join_threads(rt);
 
-    for (int i = 0; i < n_workers; i++) pthread_join(workers[i], NULL);
-
-    pthread_mutex_lock(&ctx.lock);
-    ctx.stopped = 1;
-    pthread_cond_broadcast(&ctx.cv);
-    pthread_mutex_unlock(&ctx.lock);
-    if (cleanup_started) pthread_join(cleanup_thread, NULL);
-
-    if (signal_started) {
-        pthread_kill(ctx.signal_thread, SIGUSR1);   // le réveille s'il attend encore
-        pthread_join(ctx.signal_thread, NULL);
+    stats->processed = atomic_load(&rt->ctx.processed);
+    stats->failed = atomic_load(&rt->ctx.failed);
+    if (rt->signal_started) {
+        processor_log(&rt->ctx.cfg->proc, 0, "Service arrêté (traitées: %d, échecs: %d)",
+                      stats->processed, stats->failed);
     }
+    if (result == SERVICE_OK && mode == SERVICE_ONCE && stats->failed > 0) result = SERVICE_SOME_FAILED;
 
-    stats_out->processed = atomic_load(&ctx.processed);
-    stats_out->failed = atomic_load(&ctx.failed);
-    if (signal_started) {
-        processor_log(pc, 0, "Service arrêté (traitées: %d, échecs: %d)", stats_out->processed, stats_out->failed);
-    }
-    if (result == SERVICE_OK && mode == SERVICE_ONCE && stats_out->failed > 0) result = SERVICE_SOME_FAILED;
+    free_resources(rt);
+    return result;
+}
 
-    watcher_destroy(ctx.watcher);
-    job_queue_destroy(ctx.queue);
-    if (ctx.inflight) {
-        for (int i = 0; i < ctx.inflight_cap; i++) free(ctx.inflight[i]);
-        free(ctx.inflight);
+ServiceResult service_run(const ServiceConfig *cfg, ServiceMode mode, ServiceStats *stats_out) {
+    ServiceStats local;
+    if (!stats_out) stats_out = &local;
+    memset(stats_out, 0, sizeof(*stats_out));
+
+    if (!cfg || !valid_config(cfg)) return SERVICE_ERROR;
+
+    int lock_fd = -1;
+    ServiceResult result = prepare_and_lock(cfg, &lock_fd);
+    if (result != SERVICE_OK) return result;
+
+    sigset_t old_mask;
+    block_signals(&old_mask);
+
+    Runtime rt;
+    memset(&rt, 0, sizeof(rt));
+    ctx_init(&rt.ctx, cfg);
+
+    result = SERVICE_ERROR;
+    if (alloc_resources(&rt) == 0 && start_threads(&rt, mode) == 0) {
+        result = process_inputs(&rt, mode);
     }
-    free(workers);
-    pthread_cond_destroy(&ctx.cv);
-    pthread_mutex_destroy(&ctx.lock);
+    result = teardown(&rt, mode, result, stats_out);
 
     pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
     close(lock_fd);

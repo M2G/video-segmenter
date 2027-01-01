@@ -1,0 +1,15 @@
+# Le contexte de build ne contient que le code : pas de dépôt, d'IDE, de builds ni de données.
+.git
+.gitignore
+.idea
+.DS_Store
+cmake-build-*
+build*
+tmp
+var
+*.mp4
+*.dSYM
+test_video_segmenter
+Dockerfile
+.dockerignore
+README.md

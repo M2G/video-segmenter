@@ -78,85 +78,111 @@ static void default_path(char *out, size_t size, const char *base, const char *s
     snprintf(out, size, "%s/%s", base, suffix);
 }
 
-int main(int argc, char **argv) {
-    const char *cmd = argc > 1 ? argv[1] : "";
+// Chemins résolus : variable d'environnement si définie, sinon valeur par défaut construite
+// à partir du dossier du programme. Ne pas copier : les pointeurs visent les tampons de la structure.
+typedef struct {
+    char d_watch[PATH_MAX], d_output[PATH_MAX], d_log[PATH_MAX], d_lock[PATH_MAX], d_seg[PATH_MAX];
+    char d_proc[PATH_MAX], d_done[PATH_MAX], d_err[PATH_MAX];
+    const char *watch, *output, *log, *lock, *segmenter, *processing, *done, *error;
+} Paths;
 
-    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
-        usage(argv[0]);
-        return 0;
-    }
-    if (strcmp(cmd, "watch") != 0 && strcmp(cmd, "once") != 0 && strcmp(cmd, "cleanup") != 0) {
-        usage(argv[0]);
-        return 2;
-    }
-
+static void resolve_paths(Paths *p) {
     char base[PATH_MAX];
     if (exe_dir(base, sizeof(base)) != 0) snprintf(base, sizeof(base), ".");
 
-    char d_watch[PATH_MAX], d_output[PATH_MAX], d_log[PATH_MAX], d_lock[PATH_MAX], d_seg[PATH_MAX];
-    default_path(d_watch, sizeof(d_watch), base, "tmp/videos");
-    default_path(d_output, sizeof(d_output), base, "var/www/html/streams");
-    default_path(d_log, sizeof(d_log), base, "var/log/video_processor.log");
-    default_path(d_lock, sizeof(d_lock), base, "var/run/video_processor.lock");
-    default_path(d_seg, sizeof(d_seg), base, "usr/local/bin/video_segmenter");
+    default_path(p->d_watch, sizeof(p->d_watch), base, "tmp/videos");
+    default_path(p->d_output, sizeof(p->d_output), base, "var/www/html/streams");
+    default_path(p->d_log, sizeof(p->d_log), base, "var/log/video_processor.log");
+    default_path(p->d_lock, sizeof(p->d_lock), base, "var/run/video_processor.lock");
+    default_path(p->d_seg, sizeof(p->d_seg), base, "usr/local/bin/video_segmenter");
 
-    const char *watch_dir = env_str("WATCH_DIR", d_watch);
-    const char *output_dir = env_str("OUTPUT_DIR", d_output);
-    char d_proc[PATH_MAX], d_done[PATH_MAX], d_err[PATH_MAX];
-    default_path(d_proc, sizeof(d_proc), watch_dir, "processing");
-    default_path(d_done, sizeof(d_done), watch_dir, "done");
-    default_path(d_err, sizeof(d_err), watch_dir, "error");
-    const char *log_path = env_str("LOG_FILE", d_log);
+    p->watch = env_str("WATCH_DIR", p->d_watch);
+    p->output = env_str("OUTPUT_DIR", p->d_output);
+    p->log = env_str("LOG_FILE", p->d_log);
+    p->lock = env_str("LOCK_FILE", p->d_lock);
+    p->segmenter = env_str("SEGMENTER", p->d_seg);
 
-    // --- cleanup : pas besoin du reste
-    if (strcmp(cmd, "cleanup") == 0) {
-        int days = argc > 2 ? atoi(argv[2]) : env_int("RETENTION_DAYS", 7, 1);
-        CleanupConfig cc = {
-            .done_dir = env_str("DONE_DIR", d_done), .error_dir = env_str("ERROR_DIR", d_err),
-            .output_dir = output_dir, .retention_days = days,
-        };
-        CleanupStats st;
-        if (cleanup_run(&cc, time(NULL), &st) != 0) {
-            fprintf(stderr, "Nettoyage impossible : durée de conservation ou dossiers invalides\n");
-            return 1;
-        }
-        printf("Nettoyage terminé: %d vidéo(s), %d dossier(s) de segments supprimé(s), %d erreur(s)\n",
-               st.files_removed, st.dirs_removed, st.errors);
-        return st.errors ? 1 : 0;
+    // processing/, done/ et error/ vivent par défaut dans le dossier surveillé
+    default_path(p->d_proc, sizeof(p->d_proc), p->watch, "processing");
+    default_path(p->d_done, sizeof(p->d_done), p->watch, "done");
+    default_path(p->d_err, sizeof(p->d_err), p->watch, "error");
+    p->processing = env_str("PROCESSING_DIR", p->d_proc);
+    p->done = env_str("DONE_DIR", p->d_done);
+    p->error = env_str("ERROR_DIR", p->d_err);
+}
+
+// Commande "cleanup" : un seul nettoyage, sans service.
+static int run_cleanup(int argc, char **argv, const Paths *p) {
+    int days = argc > 2 ? atoi(argv[2]) : env_int("RETENTION_DAYS", 7, 1);
+    CleanupConfig cc = {
+        .done_dir = p->done, .error_dir = p->error,
+        .output_dir = p->output, .retention_days = days,
+    };
+    CleanupStats st;
+    if (cleanup_run(&cc, time(NULL), &st) != 0) {
+        fprintf(stderr, "Nettoyage impossible : durée de conservation ou dossiers invalides\n");
+        return 1;
     }
+    printf("Nettoyage terminé: %d vidéo(s), %d dossier(s) de segments supprimé(s), %d erreur(s)\n",
+           st.files_removed, st.dirs_removed, st.errors);
+    return st.errors ? 1 : 0;
+}
 
-    // --- journal : en ajout, créé avec son dossier
+// Ouvre le journal en ajout, en créant son dossier.
+static FILE *open_log(const char *log_path) {
     char log_dir[PATH_MAX];
     snprintf(log_dir, sizeof(log_dir), "%s", log_path);
     char *slash = strrchr(log_dir, '/');
     if (slash && slash != log_dir) { *slash = '\0'; processor_mkdir_p(log_dir); }
+
     FILE *log = fopen(log_path, "a");
-    if (!log) {
-        fprintf(stderr, "Impossible d'ouvrir le journal %s : %s\n", log_path, strerror(errno));
-        return 1;
+    if (!log) fprintf(stderr, "Impossible d'ouvrir le journal %s : %s\n", log_path, strerror(errno));
+    return log;
+}
+
+static void build_config(ServiceConfig *cfg, const Paths *p, FILE *log) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->proc.output_dir = p->output;
+    cfg->proc.processing_dir = p->processing;
+    cfg->proc.done_dir = p->done;
+    cfg->proc.error_dir = p->error;
+    cfg->proc.segmenter_path = p->segmenter;
+    cfg->proc.segment_duration = env_int("SEGMENT_DURATION", 10, 1);
+    cfg->proc.max_segments = env_int("MAX_SEGMENTS", 0, 0);
+    cfg->proc.extension = env_str("EXTENSION", ".ts");
+    cfg->proc.stability_check = env_int("STABILITY_CHECK", 1, 0) != 0;
+    cfg->proc.timeout_s = env_int("SEGMENT_TIMEOUT", 1800, 0);
+    cfg->proc.log_file = log;
+    cfg->proc.echo = stdout;
+
+    cfg->watch_dir = p->watch;
+    cfg->lock_path = p->lock;
+    cfg->max_parallel = env_int("MAX_PARALLEL", 2, 1);
+    cfg->rescan_ms = env_int("POLL_INTERVAL", 30, 0) * 1000;
+    cfg->retention_days = env_int("RETENTION_DAYS", 7, 0);
+    cfg->cleanup_interval_s = env_int("CLEANUP_INTERVAL", 3600, 1);
+}
+
+static int exit_code(ServiceResult rc) {
+    switch (rc) {
+        case SERVICE_OK:          return 0;
+        case SERVICE_SOME_FAILED: return 1;
+        case SERVICE_LOCKED:      return 3;
+        default:                  return 2;
     }
+}
+
+static int is_command(const char *cmd) {
+    return strcmp(cmd, "watch") == 0 || strcmp(cmd, "once") == 0 || strcmp(cmd, "cleanup") == 0;
+}
+
+// Lance le service et retourne le code de sortie du programme.
+static int run_service(const char *cmd, const Paths *paths) {
+    FILE *log = open_log(paths->log);
+    if (!log) return 1;
 
     ServiceConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.proc.output_dir = output_dir;
-    cfg.proc.processing_dir = env_str("PROCESSING_DIR", d_proc);
-    cfg.proc.done_dir = env_str("DONE_DIR", d_done);
-    cfg.proc.error_dir = env_str("ERROR_DIR", d_err);
-    cfg.proc.segmenter_path = env_str("SEGMENTER", d_seg);
-    cfg.proc.segment_duration = env_int("SEGMENT_DURATION", 10, 1);
-    cfg.proc.max_segments = env_int("MAX_SEGMENTS", 0, 0);
-    cfg.proc.extension = env_str("EXTENSION", ".ts");
-    cfg.proc.stability_check = env_int("STABILITY_CHECK", 1, 0) != 0;
-    cfg.proc.timeout_s = env_int("SEGMENT_TIMEOUT", 1800, 0);
-    cfg.proc.log_file = log;
-    cfg.proc.echo = stdout;
-
-    cfg.watch_dir = watch_dir;
-    cfg.lock_path = env_str("LOCK_FILE", d_lock);
-    cfg.max_parallel = env_int("MAX_PARALLEL", 2, 1);
-    cfg.rescan_ms = env_int("POLL_INTERVAL", 30, 0) * 1000;
-    cfg.retention_days = env_int("RETENTION_DAYS", 7, 0);
-    cfg.cleanup_interval_s = env_int("CLEANUP_INTERVAL", 3600, 1);
+    build_config(&cfg, paths, log);
 
     if (access(cfg.proc.segmenter_path, X_OK) != 0) {
         fprintf(stderr, "Le binaire %s n'existe pas ou n'est pas exécutable\n", cfg.proc.segmenter_path);
@@ -164,15 +190,32 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int is_once = strcmp(cmd, "once") == 0;
     ServiceStats stats;
-    ServiceResult rc = service_run(&cfg, strcmp(cmd, "watch") == 0 ? SERVICE_WATCH : SERVICE_ONCE, &stats);
+    ServiceResult rc = service_run(&cfg, is_once ? SERVICE_ONCE : SERVICE_WATCH, &stats);
 
-    if (strcmp(cmd, "once") == 0 && rc != SERVICE_LOCKED && rc != SERVICE_ERROR) {
-        char line[200];
-        snprintf(line, sizeof(line), "Résumé: %d vidéo(s) traitée(s) | Succès: %d | Échecs: %d\n",
-                 stats.processed + stats.failed, stats.processed, stats.failed);
-        fputs(line, stdout);
+    if (is_once && rc != SERVICE_LOCKED && rc != SERVICE_ERROR) {
+        printf("Résumé: %d vidéo(s) traitée(s) | Succès: %d | Échecs: %d\n",
+               stats.processed + stats.failed, stats.processed, stats.failed);
     }
     fclose(log);
-    return rc == SERVICE_OK ? 0 : (rc == SERVICE_SOME_FAILED ? 1 : (rc == SERVICE_LOCKED ? 3 : 2));
+    return exit_code(rc);
+}
+
+int main(int argc, char **argv) {
+    const char *cmd = argc > 1 ? argv[1] : "";
+
+    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
+        usage(argv[0]);
+        return 0;
+    }
+    if (!is_command(cmd)) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    Paths paths;
+    resolve_paths(&paths);
+    if (strcmp(cmd, "cleanup") == 0) return run_cleanup(argc, argv, &paths);
+    return run_service(cmd, &paths);
 }

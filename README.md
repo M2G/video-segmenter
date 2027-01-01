@@ -96,10 +96,20 @@ OUTPUT_DIR/
 
 ## Tests
 
+Tous les tests d'un coup, dans Docker (Linux, inotify disponible) :
+
 ```bash
-docker build --target builder -t vs-test .
-docker run --rm vs-test ./build/test_service     # ou test_processor, test_watcher, test_job_queue, test_cleanup, test_pkt_queue
+docker build --target tests .
 ```
+
+Ou en local (Linux) :
+
+```bash
+cmake -B build && cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+`-DBUILD_TESTS=OFF` ne compile que le programme (c'est ce que fait l'image finale).
 
 ## Lecture des segments
 

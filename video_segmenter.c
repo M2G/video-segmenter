@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <limits.h>
+#include <stdarg.h>
 
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -16,33 +18,30 @@
 #include "video_segmenter.h"
 #include "pkt_queue.h"
 
-#define MAX_FILENAME_LENGTH 512
 #define INITIAL_SEGMENTS    256
-// En mode VOD (max_list_length == 0), la playlist n'est écrite qu'une fois, à la fin : un
-// observateur qui la voit apparaître sait que tous les segments existent (le backend marque
-// le job DONE à ce moment-là). Elle évite aussi de réécrire toute la liste à chaque segment
-// (coût O(n²) : 6000 segments = 5,4 s). En fenêtre glissante (live), elle est écrite à chaque segment.
 // Taille du tampon de lecture du fichier d'entrée. Le défaut de FFmpeg (32 Ko) est trop petit
 // pour un MP4 dont l'audio et la vidéo sont éloignés : chaque saut vide le tampon et le
 // fichier est relu plusieurs fois. Avec 8 Mo, les sauts restent dans le tampon (sans appel système).
 #define INPUT_BUFFER_SIZE   (8 * 1024 * 1024)
-#define FF_INPUT_BUF_SIZE   128
+#define ERRBUF_SIZE         128
 // Marge de tolérance (secondes) avant la durée cible d'un segment.
 // Sans cette marge, une keyframe arrivant juste après la durée exacte
 // (ex: 10.01s au lieu de 10.0s) ferait attendre la keyframe suivante,
 // produisant des segments trop longs (une sorte de curseur d'ajustement du temps).
 #define SEGMENT_DURATION_MARGIN 0.25
 
-// @see https://github.com/catchorg/Catch2/issues/929#issuecomment-308663820
-// @see https://github.com/catchorg/Catch2/issues/929#issuecomment-308663820
-#define CHECK(cond, msg, ...)                                     \
-do {                                                          \
-    if (cond) {                                               \
-        fprintf(stderr, "Erreur: " msg "\n", ##__VA_ARGS__); \
-        ret = SEG_ERR;                                        \
-        goto cleanup;                                         \
-    }                                                         \
-} while((void)0, 0)
+// Affiche une erreur sur stderr et retourne SEG_ERR.
+#define FAIL(...) seg_fail(__VA_ARGS__)
+static SegResult seg_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static SegResult seg_fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("Erreur: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    return SEG_ERR;
+}
 
 // Temps (en secondes) d'un paquet : pts si présent, sinon dts, sinon 'fallback'.
 // Certains flux n'ont pas de pts (AV_NOPTS_VALUE) : le multiplier tel quel donne une valeur absurde.
@@ -165,7 +164,7 @@ static void close_input(AVFormatContext **ctx, InputIO *io, AVIOContext **avio) 
 }
 
 static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream) {
-     AVStream *out_stream = avformat_new_stream(output_ctx, NULL);
+    AVStream *out_stream = avformat_new_stream(output_ctx, NULL);
 
     if (!out_stream) {
         fprintf(stderr, "Erreur: Impossible d'allouer le flux de sortie\n");
@@ -183,22 +182,36 @@ static AVStream *add_out_stream(AVFormatContext *output_ctx, AVStream *in_stream
     return out_stream;
 }
 
-static SegResult write_index_file(
-    const char        *index,
-    const char        *tmp_index,
-    unsigned int       num_segments,
-    const double       *durations,
-    unsigned int       offset,
-    const char        *prefix,
-    const char        *ext,
-    unsigned int       max_duration,
-    int                islast
-) {
-    if (num_segments < 1) return SEG_OK;
+typedef struct {
+    double      *durations;
+    size_t       capacity;
+    unsigned int count;          // segments présents dans la playlist
+    unsigned int max_duration;   // durée arrondie du plus long (EXT-X-TARGETDURATION)
+    unsigned int offset;         // numéro du premier segment de la playlist (EXT-X-MEDIA-SEQUENCE)
+} Playlist;
 
-    FILE *fp = fopen(tmp_index, "w");
+// Paramètres (ne changent pas pendant la segmentation).
+typedef struct {
+    const char *dir;
+    const char *name;
+    const char *ext;
+    const char *index;
+    char        tmp_index[PATH_MAX];
+    int         max_list_length;
+    int         segment_length;
+} SegParams;
+
+// Écrit la playlist (fichier temporaire puis renommage : un lecteur ne voit jamais une playlist à moitié écrite).
+// En mode VOD (max_list_length == 0), elle n'est écrite qu'une fois, à la fin : un observateur qui la voit
+// apparaître sait que tous les segments existent (le backend marque le job DONE à ce moment-là). Elle évite
+// aussi de réécrire toute la liste à chaque segment (coût O(n²) : 6000 segments = 5,4 s).
+// En fenêtre glissante (live), elle est réécrite à chaque segment.
+static SegResult write_index_file(const SegParams *p, const Playlist *pl, int islast) {
+    if (pl->count < 1) return SEG_OK;
+
+    FILE *fp = fopen(p->tmp_index, "w");
     if (!fp) {
-        fprintf(stderr, "Erreur: Impossible d'ouvrir '%s' pour écriture: %s\n", tmp_index, strerror(errno));
+        fprintf(stderr, "Erreur: Impossible d'ouvrir '%s' pour écriture: %s\n", p->tmp_index, strerror(errno));
         return SEG_ERR;
     }
 
@@ -206,40 +219,37 @@ static SegResult write_index_file(
                 "#EXT-X-VERSION:3\n"
                 "#EXT-X-MEDIA-SEQUENCE:%u\n"
                 "#EXT-X-TARGETDURATION:%u\n",
-            offset, max_duration < 1 ? 1 : max_duration);
+            pl->offset, pl->max_duration < 1 ? 1 : pl->max_duration);
 
-    for (unsigned int i = 0; i < num_segments; i++) {
-        // if (fp, duration[i], prefix, i + offset, ext < 0) fclose(fp);
-        if (fprintf(fp, "#EXTINF:%.3f,\n%s-%u%s\n", durations[i], prefix, i + offset, ext) < 0) {
+    for (unsigned int i = 0; i < pl->count; i++) {
+        if (fprintf(fp, "#EXTINF:%.3f,\n%s-%u%s\n", pl->durations[i], p->name, i + pl->offset, p->ext) < 0) {
             fprintf(stderr, "Erreur : Échec écriture idx\n");
             fclose(fp);
-
             return SEG_ERR;
         }
     }
-
     if (islast) fprintf(fp, "#EXT-X-ENDLIST\n");
-
     fclose(fp);
 
-    if (rename(tmp_index, index) != 0) {
-        fprintf(stderr, "Erreur : rename '%s' > '%s' : %s\n", tmp_index, index, strerror(errno));
+    if (rename(p->tmp_index, p->index) != 0) {
+        fprintf(stderr, "Erreur : rename '%s' > '%s' : %s\n", p->tmp_index, p->index, strerror(errno));
         return SEG_ERR;
     }
-
     return SEG_OK;
 }
 
-static SegResult open_next_segment(
-    AVFormatContext *output_ctx,
-    char *filename_out,
-    size_t filename_size,
-    const char *dir,
-    const char *name,
-    unsigned int idx,
-    const char *ext
-) {
-    snprintf(filename_out, filename_size, "%s/%s-%u%s", dir, name, idx, ext);
+// Écrit le chemin du segment numéro idx dans out. Retourne -1 s'il est trop long (jamais tronqué).
+static int segment_path(char *out, size_t size, const SegParams *p, unsigned int idx) {
+    int n = snprintf(out, size, "%s/%s-%u%s", p->dir, p->name, idx, p->ext);
+    return (n < 0 || (size_t)n >= size) ? -1 : 0;
+}
+
+static SegResult open_next_segment(const SegParams *p, AVFormatContext *output_ctx,
+                                   char *filename_out, size_t filename_size, unsigned int idx) {
+    if (segment_path(filename_out, filename_size, p, idx) != 0) {
+        fprintf(stderr, "Erreur : Chemin de segment trop long\n");
+        return SEG_ERR;
+    }
 
     if (avio_open(&output_ctx->pb, filename_out, AVIO_FLAG_WRITE) < 0) {
         fprintf(stderr, "Erreur : Impossible d'ouvrir '%s'\n", filename_out);
@@ -289,262 +299,347 @@ static int next_packet(AVFormatContext *ctx, PktQueue *queue, AVPacket *pkt) {
     return av_read_frame(ctx, pkt);
 }
 
+// ---------------------------------------------------------------------------
+// Liste des segments de la playlist
+// ---------------------------------------------------------------------------
+
+
+static unsigned int round_duration(double d) {
+    return (unsigned int)rint(d);
+}
+
+static SegResult playlist_add(Playlist *pl, double duration) {
+    if (ensure_capacity(&pl->durations, &pl->capacity, (size_t)pl->count + 1) != SEG_OK) {
+        return FAIL("Impossible d'agrandir la liste des segments");
+    }
+    pl->durations[pl->count++] = duration;
+
+    unsigned int rounded = round_duration(duration);
+    if (rounded > pl->max_duration) pl->max_duration = rounded;
+    return SEG_OK;
+}
+
+// Fenêtre glissante : retire le plus ancien segment de la liste.
+static void playlist_drop_oldest(Playlist *pl) {
+    unsigned int removed = round_duration(pl->durations[0]);
+    pl->offset++;
+    pl->count--;
+    memmove(pl->durations, pl->durations + 1, pl->count * sizeof(pl->durations[0]));
+
+    // recalcule le max seulement si le segment retiré était le plus long
+    if (removed >= pl->max_duration) {
+        pl->max_duration = 0;
+        for (unsigned int i = 0; i < pl->count; i++) {
+            unsigned int d = round_duration(pl->durations[i]);
+            if (d > pl->max_duration) pl->max_duration = d;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// État d'une segmentation
+// ---------------------------------------------------------------------------
+
+
+typedef struct {
+    AVFormatContext *in;
+    InputIO          io;
+    AVIOContext     *avio;
+    int              in_video;      // index des flux d'entrée (-1 : absent)
+    int              in_audio;
+    AVRational       in_video_tb;
+    AVRational       in_audio_tb;
+    double           video_pts2time;
+
+    AVFormatContext *out;
+    int              out_video;
+    int              out_audio;
+
+    Playlist         pl;
+
+    PktQueue        *pq;            // mode pipeline
+    ReaderArg        reader_arg;
+    pthread_t        reader;
+    int              reader_started;
+} Seg;
+
+// Position dans la vidéo pendant la boucle d'écriture.
+typedef struct {
+    double       segment_start;
+    double       pkt_time;
+    double       seg_end_time;      // fin (pts + durée) du dernier paquet vidéo vu
+    int          wait_first_keyframe;
+    unsigned int output_idx;        // numéro du segment en cours d'écriture
+    char         current_file[PATH_MAX];
+} Cursor;
+
+// Mémorise le premier flux vidéo et le premier flux audio.
+static void find_streams(Seg *s) {
+    for (unsigned int i = 0; i < s->in->nb_streams; i++) {
+        enum AVMediaType type = s->in->streams[i]->codecpar->codec_type;
+        if (type == AVMEDIA_TYPE_VIDEO && s->in_video < 0) s->in_video = (int)i;
+        if (type == AVMEDIA_TYPE_AUDIO && s->in_audio < 0) s->in_audio = (int)i;
+    }
+}
+
+// Vérifie que les codecs peuvent être copiés tels quels dans du MPEG-TS pour HLS.
+static SegResult check_codecs(const Seg *s) {
+    enum AVCodecID vid = s->in->streams[s->in_video]->codecpar->codec_id;
+    if (!is_hls_video_codec(vid)) {
+        return FAIL("Codec vidéo '%s' non supporté (H.264 ou HEVC attendu)", avcodec_get_name(vid));
+    }
+    if (s->in_audio < 0) return SEG_OK;
+
+    enum AVCodecID aid = s->in->streams[s->in_audio]->codecpar->codec_id;
+    if (!is_hls_audio_codec(aid)) {
+        return FAIL("Codec audio '%s' non supporté (AAC, MP3, MP2, AC3 ou EAC3 attendu)", avcodec_get_name(aid));
+    }
+    return SEG_OK;
+}
+
+// Ouvre le fichier, repère les flux vidéo/audio et vérifie que leurs codecs passent en HLS.
+static SegResult open_and_probe(Seg *s, const char *input_file) {
+    int ff_ret = open_input(&s->in, &s->io, &s->avio, input_file);
+    if (ff_ret < 0) {
+        char errbuf[ERRBUF_SIZE];
+        av_strerror(ff_ret, errbuf, sizeof(errbuf));
+        fprintf(stderr, "Erreur : Impossible d'ouvrir '%s' : %s\n", input_file, errbuf);
+        return SEG_ERR;
+    }
+    if (avformat_find_stream_info(s->in, NULL) < 0) return FAIL("Impossible de lire les infos. des flux");
+
+    find_streams(s);
+    if (s->in_video < 0) return FAIL("Aucun flux vidéo trouvé");
+    if (check_codecs(s) != SEG_OK) return SEG_ERR;
+
+    // Bases de temps copiées maintenant : en mode pipeline le lecteur utilise le contexte d'entrée
+    s->in_video_tb = s->in->streams[s->in_video]->time_base;
+    s->video_pts2time = av_q2d(s->in_video_tb);
+    if (s->in_audio >= 0) s->in_audio_tb = s->in->streams[s->in_audio]->time_base;
+    printf("Flux vidéo : idx %d\n", s->in_video);
+    if (s->in_audio >= 0) printf("Flux audio : idx %d\n", s->in_audio);
+    return SEG_OK;
+}
+
+// Crée la sortie MPEG-TS, le premier segment et écrit l'en-tête.
+static SegResult open_output(Seg *s, const SegParams *p, Cursor *c) {
+    if (avformat_alloc_output_context2(&s->out, NULL, "mpegts", NULL) < 0) {
+        return FAIL("Impossible d'allouer le ctx de sortie");
+    }
+
+    AVStream *video = add_out_stream(s->out, s->in->streams[s->in_video]);
+    if (!video) return FAIL("Impossible d'allouer le stream vidéo");
+    s->out_video = video->index;
+
+    if (s->in_audio >= 0) {
+        AVStream *audio = add_out_stream(s->out, s->in->streams[s->in_audio]);
+        if (!audio) return FAIL("Impossible d'allouer le stream audio");
+        s->out_audio = audio->index;
+    }
+
+    if (open_next_segment(p, s->out, c->current_file, sizeof(c->current_file), c->output_idx) != SEG_OK) {
+        return FAIL("Impossible d'ouvrir le premier segment");
+    }
+    if (avformat_write_header(s->out, NULL) < 0) {
+        avio_closep(&s->out->pb);
+        return FAIL("Impossible d'écrire l'en-tête MPEG-TS");
+    }
+    return SEG_OK;
+}
+
+// Mode pipeline : démarre le thread de lecture. En cas d'échec, retombe sur la lecture directe.
+static void start_reader(Seg *s) {
+    s->pq = pkt_queue_create(PIPELINE_MAX_PACKETS, PIPELINE_MAX_BYTES);
+    s->reader_arg = (ReaderArg){ s->in, s->pq, s->in_video, s->in_audio };
+    if (s->pq && pthread_create(&s->reader, NULL, reader_main, &s->reader_arg) == 0) {
+        s->reader_started = 1;
+        printf("Mode pipeline : thread de lecture actif\n");
+        return;
+    }
+    fprintf(stderr, "Avertissement : pipeline indisponible, lecture directe\n");
+    pkt_queue_destroy(s->pq);
+    s->pq = NULL;
+}
+
+// Trie le paquet lu. Retourne 0 s'il doit être ignoré (il est alors libéré).
+static int prepare_packet(const Seg *s, Cursor *c, AVPacket *pkt, int *is_keyframe) {
+    *is_keyframe = 0;
+
+    if (pkt->stream_index == s->in_video) {
+        c->pkt_time = packet_time(pkt, s->video_pts2time, c->pkt_time);
+        *is_keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if (*is_keyframe && c->wait_first_keyframe) {
+            c->wait_first_keyframe = 0;
+            c->segment_start = c->pkt_time;
+        }
+        pkt->stream_index = s->out_video;
+    } else if (pkt->stream_index == s->in_audio && s->out_audio >= 0) {
+        pkt->stream_index = s->out_audio;
+    } else {
+        av_packet_unref(pkt);
+        return 0;
+    }
+
+    if (c->wait_first_keyframe) {      // rien n'est écrit avant la première image clé
+        av_packet_unref(pkt);
+        return 0;
+    }
+    return 1;
+}
+
+// Termine le segment en cours sur une nouvelle image clé et ouvre le suivant.
+static SegResult rotate_segment(Seg *s, const SegParams *p, Cursor *c) {
+    avio_flush(s->out->pb);
+    avio_closep(&s->out->pb);
+
+    // La nouvelle image clé marque la fin exacte du segment précédent
+    if (playlist_add(&s->pl, c->pkt_time - c->segment_start) != SEG_OK) return SEG_ERR;
+
+    char old_filename[PATH_MAX];
+    old_filename[0] = '\0';
+    if (p->max_list_length > 0 && s->pl.count > (unsigned int)p->max_list_length) {
+        if (segment_path(old_filename, sizeof(old_filename), p, s->pl.offset) != 0) {
+            old_filename[0] = '\0';
+        }
+        playlist_drop_oldest(&s->pl);
+    }
+    // playlist intermédiaire : seulement en fenêtre glissante (live)
+    if (p->max_list_length > 0) {
+        write_index_file(p, &s->pl, 0);
+    }
+
+    c->output_idx++;
+    if (open_next_segment(p, s->out, c->current_file, sizeof(c->current_file), c->output_idx) != SEG_OK) {
+        return SEG_ERR;
+    }
+    if (old_filename[0]) unlink(old_filename);
+    c->segment_start = c->pkt_time;
+    return SEG_OK;
+}
+
+// Convertit les horloges du paquet vers celles de la sortie.
+static void rescale_packet(const Seg *s, AVPacket *pkt, int original_stream) {
+    AVRational in_tb = original_stream == s->in_video ? s->in_video_tb : s->in_audio_tb;
+    AVRational out_tb = s->out->streams[pkt->stream_index]->time_base;
+
+    pkt->pts = av_rescale_q_rnd(pkt->pts, in_tb, out_tb, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    pkt->dts = av_rescale_q_rnd(pkt->dts, in_tb, out_tb, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    pkt->duration = av_rescale_q(pkt->duration, in_tb, out_tb);
+    pkt->pos = -1;
+}
+
+// Lit tous les paquets et les écrit, en changeant de segment à chaque image clé assez espacée.
+static SegResult write_packets(Seg *s, const SegParams *p, Cursor *c, AVPacket *pkt) {
+    while (next_packet(s->in, s->pq, pkt) >= 0) {
+        int original_stream = pkt->stream_index;
+        int is_keyframe;
+        if (!prepare_packet(s, c, pkt, &is_keyframe)) continue;
+
+        if (is_keyframe && (c->pkt_time - c->segment_start) >= (p->segment_length - SEGMENT_DURATION_MARGIN)) {
+            if (rotate_segment(s, p, c) != SEG_OK) {
+                av_packet_unref(pkt);
+                return SEG_ERR;
+            }
+        }
+        if (pkt->stream_index == s->out_video) {
+            double end = c->pkt_time + (double)pkt->duration * s->video_pts2time;
+            if (end > c->seg_end_time) c->seg_end_time = end;
+        }
+
+        rescale_packet(s, pkt, original_stream);
+
+        // erreur fatale : on s'arrête
+        if (av_interleaved_write_frame(s->out, pkt) < 0) {
+            av_packet_unref(pkt);
+            return FAIL("Impossible d'écrire le paquet");
+        }
+    }
+    return SEG_OK;
+}
+
+// Ferme le dernier segment et écrit la playlist finale.
+static SegResult finish_output(Seg *s, const SegParams *p, Cursor *c) {
+    av_write_trailer(s->out);
+    avio_closep(&s->out->pb);
+
+    if (c->wait_first_keyframe) return FAIL("Aucune image clé trouvée : rien à segmenter");
+
+    // fin du dernier paquet (pts + durée), pas seulement son début
+    double last_dur = c->seg_end_time - c->segment_start;
+    if (last_dur < 0.001) last_dur = 0.001;
+    if (playlist_add(&s->pl, last_dur) != SEG_OK) return SEG_ERR;
+
+    return write_index_file(p, &s->pl, 1);
+}
+
+static void close_all(Seg *s, AVPacket **pkt) {
+    // le lecteur utilise le contexte d'entrée : il doit être arrêté avant de le fermer
+    if (s->reader_started) {
+        pkt_queue_abort(s->pq);
+        pthread_join(s->reader, NULL);
+    }
+    pkt_queue_destroy(s->pq);
+    free(s->pl.durations);
+    av_packet_free(pkt);
+    if (s->out) {
+        if (s->out->pb) avio_closep(&s->out->pb);
+        avformat_free_context(s->out);
+    }
+    close_input(&s->in, &s->io, &s->avio);
+}
+
 SegResult segment_video(
-const char *input_file,
-const char *base_dirpath,
-const char *output_idx_file,
-const char *base_file_name,
-const char *base_file_ext,
-int segment_length,
-int max_list_length) {
+    const char *input_file,
+    const char *base_dirpath,
+    const char *output_idx_file,
+    const char *base_file_name,
+    const char *base_file_ext,
+    int segment_length,
+    int max_list_length) {
     return segment_video_opts(input_file, base_dirpath, output_idx_file, base_file_name,
                               base_file_ext, segment_length, max_list_length, NULL);
 }
 
 SegResult segment_video_opts(
-const char *input_file,
-const char *base_dirpath,
-const char *output_idx_file,
-const char *base_file_name,
-const char *base_file_ext,
-int segment_length,
-int max_list_length,
-const SegOptions *opts) {
-    AVFormatContext *input_ctx = NULL;
-    AVFormatContext *output_ctx = NULL;
+    const char *input_file,
+    const char *base_dirpath,
+    const char *output_idx_file,
+    const char *base_file_name,
+    const char *base_file_ext,
+    int segment_length,
+    int max_list_length,
+    const SegOptions *opts) {
+    Seg s = { .in_video = -1, .in_audio = -1, .out_video = -1, .out_audio = -1,
+              .in_video_tb = {0, 1}, .in_audio_tb = {0, 1}, .io = { .fd = -1 },
+              .pl = { .offset = 1 } };
+    SegParams p = { .dir = base_dirpath, .name = base_file_name, .ext = base_file_ext,
+                    .index = output_idx_file, .max_list_length = max_list_length,
+                    .segment_length = segment_length };
+    Cursor c = { .wait_first_keyframe = 1, .output_idx = 1 };
     AVPacket *pkt = NULL;
-    SegResult ret = SEG_OK;
+    SegResult ret = SEG_ERR;
 
-    char current_file_name[MAX_FILENAME_LENGTH];
-    char tmp_idx_file[MAX_FILENAME_LENGTH];
-    double *durations = NULL;
-    size_t durations_cap = 0;
-    unsigned int max_duration = 0;
-    unsigned int num_segments = 0;
-    unsigned int output_idx = 1;
-    unsigned int list_offset = 1;
-
-    double segment_start = 0.0;
-    double pkt_time = 0.0;
-    double seg_end_time = 0.0; // fin (pts + durée) du dernier paquet vidéo vu
-
-    int input_video_idx = -1;
-    int input_audio_idx = -1;
-    int output_video_idx = -1;
-    int output_audio_idx = -1;
-    int wait_first_keyframe = 1;
-
-    // mode pipeline
-    PktQueue *pq = NULL;
-    pthread_t reader_thread;
-    int reader_started = 0;
-    ReaderArg reader_arg;
-    AVRational in_video_tb = {0, 1};
-    AVRational in_audio_tb = {0, 1};
-
-    snprintf(tmp_idx_file, MAX_FILENAME_LENGTH, "%s.tmp", output_idx_file);
-
-    InputIO input_io = { .fd = -1 };
-    AVIOContext *input_avio = NULL;
-
-    int ff_ret = open_input(&input_ctx, &input_io, &input_avio, input_file);
-    if (ff_ret < 0) {
-        char errbuf[FF_INPUT_BUF_SIZE];
-        av_strerror(ff_ret, errbuf, sizeof(errbuf));
-        fprintf(stderr, "Erreur : Impossible d'ouvrir '%s' : %s\n", input_file, errbuf);
-        ret = SEG_ERR;
-        goto cleanup;
-    }
-    CHECK(avformat_find_stream_info(input_ctx, NULL) < 0, "Impossible de lire les infos. des flux");
-
-    // détecte des flux vidéo/audio
-    for (unsigned int i = 0; i < input_ctx->nb_streams; i++) {
-        enum AVMediaType type = input_ctx->streams[i]->codecpar->codec_type;
-        if (type == AVMEDIA_TYPE_VIDEO && input_video_idx < 0) input_video_idx = i;
-        if (type == AVMEDIA_TYPE_AUDIO && input_audio_idx < 0) input_audio_idx = i;
-    }
-    CHECK(input_video_idx < 0, "Aucun flux vidéo trouvé");
-    {
-        enum AVCodecID vid = input_ctx->streams[input_video_idx]->codecpar->codec_id;
-        CHECK(!is_hls_video_codec(vid), "Codec vidéo '%s' non supporté (H.264 ou HEVC attendu)",
-              avcodec_get_name(vid));
-        if (input_audio_idx >= 0) {
-            enum AVCodecID aid = input_ctx->streams[input_audio_idx]->codecpar->codec_id;
-            CHECK(!is_hls_audio_codec(aid), "Codec audio '%s' non supporté (AAC, MP3, MP2, AC3 ou EAC3 attendu)",
-                  avcodec_get_name(aid));
-        }
-    }
-    // Bases de temps copiées maintenant : en mode pipeline le lecteur utilise le contexte d'entrée
-    in_video_tb = input_ctx->streams[input_video_idx]->time_base;
-    if (input_audio_idx >= 0) in_audio_tb = input_ctx->streams[input_audio_idx]->time_base;
-    printf("Flux vidéo : idx %d\n", input_video_idx);
-    if (input_audio_idx >= 0) printf("Flux audio : idx %d\n", input_audio_idx);
-
-    CHECK(avformat_alloc_output_context2(&output_ctx, NULL, "mpegts", NULL) < 0, "Impossible d'allouer le ctx de sortie");
-
-    AVStream *output_video_stream = add_out_stream(output_ctx, input_ctx->streams[input_video_idx]);
-    CHECK(!output_video_stream, "Impossible d'allouer le stream vidéo");
-    output_video_idx = output_video_stream->index;
-
-    AVStream *output_audio_stream = NULL;
-    if (input_audio_idx >= 0) {
-        output_audio_stream = add_out_stream(output_ctx, input_ctx->streams[input_audio_idx]);
-        CHECK(!output_audio_stream, "Impossible d'allouer le stream audio");
-        output_audio_idx = output_audio_stream->index;
+    int n = snprintf(p.tmp_index, sizeof(p.tmp_index), "%s.tmp", output_idx_file);
+    if (n < 0 || (size_t)n >= sizeof(p.tmp_index)) {
+        FAIL("Chemin de la playlist trop long");
+        goto done;
     }
 
-    CHECK(open_next_segment(
-        output_ctx, current_file_name, MAX_FILENAME_LENGTH, base_dirpath, base_file_name, output_idx, base_file_ext)
-        != SEG_OK, "Impossible d'ouvrir le premier segment");
+    if (open_and_probe(&s, input_file) != SEG_OK) goto done;
+    if (open_output(&s, &p, &c) != SEG_OK) goto done;
 
-    if (avformat_write_header(output_ctx, NULL) < 0) {
-        avio_closep(&output_ctx->pb);
-        CHECK(1, "Impossible d'écrire l'en-tête MPEG-TS");
-    }
-    const double video_pts2time = av_q2d(input_ctx->streams[input_video_idx]->time_base);
-    // alloc packet
     pkt = av_packet_alloc();
-    CHECK(!pkt, "Impossible d'allouer AVPacket");
-
-    if (opts && opts->pipeline) {
-        pq = pkt_queue_create(PIPELINE_MAX_PACKETS, PIPELINE_MAX_BYTES);
-        reader_arg = (ReaderArg){ input_ctx, pq, input_video_idx, input_audio_idx };
-        if (pq && pthread_create(&reader_thread, NULL, reader_main, &reader_arg) == 0) {
-            reader_started = 1;
-            printf("Mode pipeline : thread de lecture actif\n");
-        } else {
-            fprintf(stderr, "Avertissement : pipeline indisponible, lecture directe\n");
-            pkt_queue_destroy(pq);
-            pq = NULL;
-        }
+    if (!pkt) {
+        FAIL("Impossible d'allouer AVPacket");
+        goto done;
     }
+    if (opts && opts->pipeline) start_reader(&s);
 
-    while (next_packet(input_ctx, pq, pkt) >= 0) {
-        int is_keyframe = 0;
-        int orginal_stream_idx = pkt->stream_index;
+    ret = write_packets(&s, &p, &c, pkt);
+    if (ret == SEG_OK) ret = finish_output(&s, &p, &c);
 
-        if (pkt->stream_index == input_video_idx) {
-            pkt_time = packet_time(pkt, video_pts2time, pkt_time);
-            is_keyframe = pkt->flags & AV_PKT_FLAG_KEY;
-            if (is_keyframe && wait_first_keyframe) {
-                wait_first_keyframe = 0;
-                segment_start = pkt_time;
-            }
-            pkt->stream_index = output_video_idx;
-        } else if (pkt->stream_index == input_audio_idx && output_audio_stream) {
-            pkt->stream_index = output_audio_idx;
-        } else {
-            av_packet_unref(pkt);
-            continue;
-        }
-
-        if (wait_first_keyframe) {
-            av_packet_unref(pkt);
-            continue;
-        }
-
-        if (is_keyframe && (pkt_time - segment_start) >= (segment_length - SEGMENT_DURATION_MARGIN)) {
-            avio_flush(output_ctx->pb);
-            avio_closep(&output_ctx->pb);
-
-            // La nouvelle keyframe marque la fin exacte du segment précédent
-            double seg_dur = pkt_time - segment_start;
-            CHECK(ensure_capacity(&durations, &durations_cap, (size_t)num_segments + 1) != SEG_OK,
-                  "Impossible d'agrandir la liste des segments");
-            unsigned int seg_dur_rounded = (unsigned int)rint(seg_dur);
-            durations[num_segments] = seg_dur;
-            if (seg_dur_rounded > max_duration) max_duration = seg_dur_rounded;
-            num_segments++;
-
-            char old_filename[MAX_FILENAME_LENGTH];
-            old_filename[0] = '\0';
-            if (max_list_length > 0 && num_segments > (unsigned int)max_list_length) {
-                snprintf(old_filename, MAX_FILENAME_LENGTH, "%s/%s-%u%s", base_dirpath, base_file_name, list_offset, base_file_ext);
-                list_offset++;
-                num_segments--;
-                unsigned int removed_rounded = (unsigned int)rint(durations[0]);
-                memmove(durations, durations + 1, num_segments * sizeof(durations[0]));
-
-                // recalcule le max seulement si le segment supprimé était le plus long
-                if (removed_rounded >= max_duration) {
-                    max_duration = 0;
-                    for (unsigned int i = 0; i < num_segments; i++) {
-                        unsigned int d = (unsigned int)rint(durations[i]);
-                        if (d > max_duration) max_duration = d;
-                    }
-                }
-            }
-            // playlist intermédiaire : seulement en fenêtre glissante (live)
-            if (max_list_length > 0) {
-                write_index_file(output_idx_file, tmp_idx_file, num_segments, durations, list_offset, base_file_name, base_file_ext, max_duration, 0);
-            }
-
-            ++output_idx;
-
-            // open seg next and delete older (unlink diff)
-            if (open_next_segment(output_ctx, current_file_name, MAX_FILENAME_LENGTH, base_dirpath, base_file_name, output_idx, base_file_ext) != SEG_OK) {
-                av_packet_unref(pkt);
-                ret = SEG_ERR;
-                goto cleanup;
-            }
-            if (old_filename[0]) unlink(old_filename);
-            segment_start = pkt_time;
-        }
-        if (pkt->stream_index == output_video_idx) {
-            double end = pkt_time + pkt->duration * video_pts2time;
-            if (end > seg_end_time) seg_end_time = end;
-        }
-
-        // Rescale timestamp : base tempo. input to output
-        AVRational in_tb = orginal_stream_idx == input_video_idx ? in_video_tb : in_audio_tb;
-        AVStream *out_stream = output_ctx->streams[pkt->stream_index];
-        pkt->pts = av_rescale_q_rnd(pkt->pts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->dts = av_rescale_q_rnd(pkt->dts, in_tb, out_stream->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-        pkt->duration = av_rescale_q(pkt->duration, in_tb, out_stream->time_base);
-        pkt->pos = -1;
-
-        // erreur fatal, stop and do not continue
-        if (av_interleaved_write_frame(output_ctx, pkt) < 0) {
-            fprintf(stderr, "Erreur : Impossible d'écrire le paquet\n");
-            av_packet_unref(pkt);
-            ret = SEG_ERR;
-            goto cleanup;
-        }
-    }
-
-    // last segm
-    av_write_trailer(output_ctx);
-    avio_closep(&output_ctx->pb);
-    if (num_segments > 0 || !wait_first_keyframe) {
-        // fin du dernier paquet (pts + durée), pas seulement son début
-        double last_dur = seg_end_time - segment_start;
-        if (last_dur < 0.001) last_dur = 0.001;
-        unsigned int last_rounded = (unsigned int)rint(last_dur);
-        CHECK(ensure_capacity(&durations, &durations_cap, (size_t)num_segments + 1) != SEG_OK,
-              "Impossible d'agrandir la liste des segments");
-        durations[num_segments] = last_dur;
-        if (last_rounded > max_duration) max_duration = last_rounded;
-        num_segments++;
-
-        ret = write_index_file(output_idx_file, tmp_idx_file, num_segments, durations,
-             list_offset, base_file_name, base_file_ext, max_duration, 1);
-    }
-    cleanup:
-    // le lecteur utilise le contexte d'entrée : il doit être arrêté avant de le fermer
-    if (reader_started) {
-        pkt_queue_abort(pq);
-        pthread_join(reader_thread, NULL);
-    }
-    pkt_queue_destroy(pq);
-    free(durations);
-     if (pkt) av_packet_free(&pkt);
-    if (output_ctx) {
-        if (output_ctx->pb) avio_closep(&output_ctx->pb);
-        avformat_free_context(output_ctx);
-    }
-    close_input(&input_ctx, &input_io, &input_avio);
-
-     if (ret == SEG_OK) printf("Segmentation finished successfully : %u segments created\n", num_segments);
-
+done:
+    close_all(&s, &pkt);
+    if (ret == SEG_OK) printf("Segmentation finished successfully : %u segments created\n", s.pl.count);
     return ret;
 }

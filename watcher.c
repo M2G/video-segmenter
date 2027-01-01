@@ -42,11 +42,29 @@ static int enqueue(Watcher *w, const char *name) {
     return 0;
 }
 
-Watcher *watcher_create(const char *dir, JobQueue *queue, int rescan_ms) {
-    if (!dir || !queue) return NULL;
-
+static int is_directory(const char *path) {
     struct stat st;
-    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// Pas de "dir//x" quand on recolle un nom de fichier.
+static void trim_trailing_slashes(char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') path[--len] = '\0';
+}
+
+// Ouvre inotify (surveillance du dossier) et l'eventfd qui sert à arrêter watcher_run().
+static int open_descriptors(Watcher *w) {
+    w->inotify_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (w->inotify_fd < 0) return -1;
+    if (inotify_add_watch(w->inotify_fd, w->dir, IN_CLOSE_WRITE | IN_MOVED_TO) < 0) return -1;
+
+    w->stop_fd = eventfd(0, EFD_CLOEXEC);
+    return w->stop_fd < 0 ? -1 : 0;
+}
+
+Watcher *watcher_create(const char *dir, JobQueue *queue, int rescan_ms) {
+    if (!dir || !queue || !is_directory(dir)) return NULL;
 
     Watcher *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
@@ -56,21 +74,17 @@ Watcher *watcher_create(const char *dir, JobQueue *queue, int rescan_ms) {
     w->rescan_ms = rescan_ms;
 
     w->dir = strdup(dir);
-    if (!w->dir) goto fail;
-    size_t len = strlen(w->dir);
-    while (len > 1 && w->dir[len - 1] == '/') w->dir[--len] = '\0';   // pas de "dir//x"
+    if (!w->dir) {
+        watcher_destroy(w);
+        return NULL;
+    }
+    trim_trailing_slashes(w->dir);
 
-    w->inotify_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    if (w->inotify_fd < 0) goto fail;
-    if (inotify_add_watch(w->inotify_fd, w->dir, IN_CLOSE_WRITE | IN_MOVED_TO) < 0) goto fail;
-
-    w->stop_fd = eventfd(0, EFD_CLOEXEC);
-    if (w->stop_fd < 0) goto fail;
+    if (open_descriptors(w) != 0) {
+        watcher_destroy(w);
+        return NULL;
+    }
     return w;
-
-fail:
-    watcher_destroy(w);
-    return NULL;
 }
 
 void watcher_destroy(Watcher *w) {
@@ -109,6 +123,11 @@ void watcher_stop(Watcher *w) {
     (void)r;
 }
 
+// Un événement sur un fichier (pas un dossier) dont le nom est une vidéo à traiter.
+static int is_candidate_event(const struct inotify_event *ev) {
+    return !(ev->mask & IN_ISDIR) && ev->len > 0 && is_candidate(ev->name);
+}
+
 // Lit les événements disponibles. Retourne 0, ou -1 si la file est fermée.
 static int drain_events(Watcher *w) {
     char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
@@ -121,11 +140,23 @@ static int drain_events(Watcher *w) {
             const struct inotify_event *ev = (const struct inotify_event *)p;
             p += sizeof(*ev) + ev->len;
 
-            if (ev->mask & IN_ISDIR) continue;
-            if (ev->len == 0 || !is_candidate(ev->name)) continue;
-            if (enqueue(w, ev->name) < 0) return -1;
+            if (is_candidate_event(ev) && enqueue(w, ev->name) < 0) return -1;
         }
     }
+}
+
+// Résultat d'une attente : continuer, s'arrêter proprement (0) ou sur erreur (-1).
+enum { RUN_ON = 1 };
+
+static int wait_and_handle(Watcher *w, struct pollfd fds[2]) {
+    int timeout = w->rescan_ms > 0 ? w->rescan_ms : -1;
+    int rc = poll(fds, 2, timeout);
+
+    if (rc < 0) return errno == EINTR ? RUN_ON : -1;
+    if (fds[1].revents & POLLIN) return 0;
+    if (rc == 0) return watcher_scan(w) < 0 ? -1 : RUN_ON;   // délai écoulé : parcours de sécurité
+    if ((fds[0].revents & POLLIN) && drain_events(w) < 0) return 0;   // file fermée : arrêt propre
+    return RUN_ON;
 }
 
 int watcher_run(Watcher *w) {
@@ -134,22 +165,7 @@ int watcher_run(Watcher *w) {
         { .fd = w->stop_fd,    .events = POLLIN },
     };
 
-    for (;;) {
-        int timeout = w->rescan_ms > 0 ? w->rescan_ms : -1;
-        int rc = poll(fds, 2, timeout);
-
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (fds[1].revents & POLLIN) return 0;
-
-        if (rc == 0) {                       // délai écoulé : parcours de sécurité
-            if (watcher_scan(w) < 0) return -1;
-            continue;
-        }
-        if (fds[0].revents & POLLIN) {
-            if (drain_events(w) < 0) return 0;   // file fermée : on s'arrête proprement
-        }
-    }
+    int state;
+    while ((state = wait_and_handle(w, fds)) == RUN_ON) { }
+    return state;
 }

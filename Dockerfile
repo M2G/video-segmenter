@@ -1,35 +1,49 @@
-FROM debian:bookworm-slim AS builder
+# --- Dépendances de compilation (partagées par "builder" et "tests") ---
+FROM debian:bookworm-slim AS base
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     libavcodec-dev \
     libavformat-dev \
     libavutil-dev \
-    libswscale-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY CMakeLists.txt main.c video_segmenter.c video_segmenter.h test_video_segmenter.c pkt_queue.c pkt_queue.h test_pkt_queue.c job_queue.c job_queue.h test_job_queue.c watcher.c watcher.h test_watcher.c processor.c processor.h test_processor.c cleanup.c cleanup.h test_cleanup.c service.c service.h service_main.c test_service.c ./
-RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build --target video_segmenter test_pkt_queue test_job_queue test_watcher test_processor test_cleanup test_service video_service
 
 
+# --- Compilation du programme : uniquement les sources de production, sans les tests ---
+FROM base AS builder
+
+COPY CMakeLists.txt main.c video_segmenter.c video_segmenter.h pkt_queue.c pkt_queue.h \
+     job_queue.c job_queue.h watcher.c watcher.h processor.c processor.h \
+     cleanup.c cleanup.h service.c service.h service_main.c ./
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF \
+    && cmake --build build --target video_segmenter video_service
+
+
+# --- Tests (à la demande) : docker build --target tests . ---
+FROM base AS tests
+
+COPY *.c *.h CMakeLists.txt ./
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Debug \
+    && cmake --build build \
+    && ctest --test-dir build --output-on-failure
+
+
+# --- Image finale : bibliothèques d'exécution et deux binaires ---
 FROM debian:bookworm-slim AS release
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     libavcodec59 \
     libavformat59 \
     libavutil57 \
-    libswscale6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY --from=builder /src/build/video_segmenter /app/usr/local/bin/video_segmenter
 COPY --from=builder /src/build/video_service /app/video_service
-
-RUN chmod +x /app/video_service /app/usr/local/bin/video_segmenter
 
 ENTRYPOINT ["/app/video_service", "watch"]

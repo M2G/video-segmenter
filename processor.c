@@ -163,9 +163,8 @@ static int wait_stable(const ProcessorConfig *cfg, const char *path) {
 
 typedef enum { RUN_OK, RUN_FAILED, RUN_TIMEOUT, RUN_SPAWN_ERROR } RunStatus;
 
-// Lance le segmenteur et attend sa fin. 'detail' reçoit une phrase pour le journal.
-static RunStatus run_segmenter(const ProcessorConfig *cfg, char *const argv[],
-                               char *detail, size_t detail_size) {
+// Lance le segmenteur : stdin vers /dev/null, stdout et stderr vers le journal (ou /dev/null).
+static int spawn_segmenter(const ProcessorConfig *cfg, char *const argv[], pid_t *pid) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
@@ -178,46 +177,41 @@ static RunStatus run_segmenter(const ProcessorConfig *cfg, char *const argv[],
         posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
     }
 
-    pid_t pid;
-    int rc = posix_spawn(&pid, cfg->segmenter_path, &fa, NULL, argv, environ);
+    int rc = posix_spawn(pid, cfg->segmenter_path, &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
-    if (rc != 0) {
-        snprintf(detail, detail_size, "lancement impossible (%s)", strerror(rc));
-        return RUN_SPAWN_ERROR;
+    return rc;
+}
+
+// Attend la fin du sous-processus, sans limite de durée. 0 si terminé.
+static int wait_forever(pid_t pid, int *status) {
+    while (waitpid(pid, status, 0) < 0) {
+        if (errno != EINTR) return -1;
     }
+    return 0;
+}
 
-    int status = 0;
-    int timed_out = 0;
+typedef enum { WAIT_DONE, WAIT_TIMEOUT, WAIT_ERROR } WaitStatus;
 
-    if (cfg->timeout_s <= 0) {
-        while (waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) { snprintf(detail, detail_size, "waitpid: %s", strerror(errno)); return RUN_FAILED; }
+// Attend la fin du sous-processus ; le tue s'il dépasse timeout_s secondes.
+static WaitStatus wait_with_timeout(pid_t pid, int timeout_s, int *status) {
+    long long deadline = now_ms() + (long long)timeout_s * 1000;
+    int delay = 1;
+    for (;;) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r == pid) return WAIT_DONE;
+        if (r < 0 && errno != EINTR) return WAIT_ERROR;
+        if (now_ms() >= deadline) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, status, 0) < 0 && errno == EINTR) { }
+            return WAIT_TIMEOUT;
         }
-    } else {
-        long long deadline = now_ms() + (long long)cfg->timeout_s * 1000;
-        int delay = 1;
-        for (;;) {
-            pid_t r = waitpid(pid, &status, WNOHANG);
-            if (r == pid) break;
-            if (r < 0 && errno != EINTR) {
-                snprintf(detail, detail_size, "waitpid: %s", strerror(errno));
-                return RUN_FAILED;
-            }
-            if (now_ms() >= deadline) {
-                kill(pid, SIGKILL);
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
-                timed_out = 1;
-                break;
-            }
-            sleep_ms(delay);
-            if (delay < 50) delay *= 2;
-        }
+        sleep_ms(delay);
+        if (delay < 50) delay *= 2;
     }
+}
 
-    if (timed_out) {
-        snprintf(detail, detail_size, "délai dépassé (%d s), sous-processus arrêté", cfg->timeout_s);
-        return RUN_TIMEOUT;
-    }
+// Traduit le statut de sortie en RunStatus et en phrase pour le journal.
+static RunStatus describe_exit(int status, char *detail, size_t detail_size) {
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return RUN_OK;
     if (WIFSIGNALED(status)) {
         snprintf(detail, detail_size, "sous-processus tué par le signal %d (%s)",
@@ -226,6 +220,37 @@ static RunStatus run_segmenter(const ProcessorConfig *cfg, char *const argv[],
         snprintf(detail, detail_size, "code de sortie %d", WEXITSTATUS(status));
     }
     return RUN_FAILED;
+}
+
+// Lance le segmenteur et attend sa fin. 'detail' reçoit une phrase pour le journal.
+static RunStatus run_segmenter(const ProcessorConfig *cfg, char *const argv[],
+                               char *detail, size_t detail_size) {
+    pid_t pid;
+    int rc = spawn_segmenter(cfg, argv, &pid);
+    if (rc != 0) {
+        snprintf(detail, detail_size, "lancement impossible (%s)", strerror(rc));
+        return RUN_SPAWN_ERROR;
+    }
+
+    int status = 0;
+    if (cfg->timeout_s <= 0) {
+        if (wait_forever(pid, &status) != 0) {
+            snprintf(detail, detail_size, "waitpid: %s", strerror(errno));
+            return RUN_FAILED;
+        }
+        return describe_exit(status, detail, detail_size);
+    }
+
+    switch (wait_with_timeout(pid, cfg->timeout_s, &status)) {
+        case WAIT_TIMEOUT:
+            snprintf(detail, detail_size, "délai dépassé (%d s), sous-processus arrêté", cfg->timeout_s);
+            return RUN_TIMEOUT;
+        case WAIT_ERROR:
+            snprintf(detail, detail_size, "waitpid: %s", strerror(errno));
+            return RUN_FAILED;
+        default:
+            return describe_exit(status, detail, detail_size);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,114 +265,143 @@ int processor_prepare(const ProcessorConfig *cfg) {
     return 0;
 }
 
-int processor_process(const ProcessorConfig *cfg, const char *input_path, ProcessResult *result) {
-    ProcessResult local = {0};
-    if (!result) result = &local;
-    memset(result, 0, sizeof(*result));
+// Ce qu'il faut savoir d'une vidéo pendant son traitement.
+typedef struct {
+    const char *filename;
+    char        name[NAME_MAX + 1];       // nom sans ".mp4"
+    char        processing_file[PATH_MAX];
+    char        output_subdir[PATH_MAX];
+    char        index_file[PATH_MAX];
+} Job;
 
-    const char *filename = base_name(input_path);
-    char name[NAME_MAX + 1];
-    strip_mp4(filename, name, sizeof(name));
-
-    processor_log(cfg, 0, "=========================================");
-    processor_log(cfg, 0, "Traitement: %s", filename);
-    processor_log(cfg, 0, "=========================================");
-
-    // 1. vers processing/ (déjà dedans : rien à faire)
-    char processing_file[PATH_MAX];
-    if (join_path(processing_file, sizeof(processing_file), cfg->processing_dir, filename) != 0) {
-        processor_log(cfg, 1, "Chemin trop long : %s/%s", cfg->processing_dir, filename);
+// Étape 1 : amène la vidéo dans processing/ (déjà dedans : rien à faire).
+static int stage_input(const ProcessorConfig *cfg, Job *job, const char *input_path) {
+    if (join_path(job->processing_file, sizeof(job->processing_file), cfg->processing_dir, job->filename) != 0) {
+        processor_log(cfg, 1, "Chemin trop long : %s/%s", cfg->processing_dir, job->filename);
         return -1;
     }
-    if (strcmp(input_path, processing_file) != 0 && rename(input_path, processing_file) != 0) {
+    if (strcmp(input_path, job->processing_file) != 0 && rename(input_path, job->processing_file) != 0) {
         processor_log(cfg, 1, "Impossible de déplacer le fichier vers processing : %s", strerror(errno));
         return -1;
     }
+    return 0;
+}
 
-    result->bytes = file_size(processing_file);
-    long long t_start = now_ms();
-
-    // 2. stabilité
+// Étape 2 : attend que le fichier ait fini d'être écrit. Met à jour result->bytes.
+static int check_stability(const ProcessorConfig *cfg, const Job *job, ProcessResult *result) {
     if (!cfg->stability_check && result->bytes > 0) {
         processor_log(cfg, 0, "Contrôle de stabilité désactivé");
-    } else {
-        processor_log(cfg, 0, "Vérification de la stabilité du fichier...");
-        if (wait_stable(cfg, processing_file) != 0) {
-            processor_log(cfg, 1, "Le fichier n'est pas stable : %s", filename);
-            move_to_dir(cfg, processing_file, cfg->error_dir);
-            return -1;
-        }
-        processor_log(cfg, 0, "Fichier stable, début du traitement");
-        result->bytes = file_size(processing_file);
+        return 0;
     }
-    long long t_stable = now_ms();
-    result->stability_ms = (int)(t_stable - t_start);
+    processor_log(cfg, 0, "Vérification de la stabilité du fichier...");
+    if (wait_stable(cfg, job->processing_file) != 0) {
+        processor_log(cfg, 1, "Le fichier n'est pas stable : %s", job->filename);
+        return -1;
+    }
+    processor_log(cfg, 0, "Fichier stable, début du traitement");
+    result->bytes = file_size(job->processing_file);
+    return 0;
+}
 
-    // 3. sous-processus
-    char output_subdir[PATH_MAX], index_file[PATH_MAX];
+// Étape 3a : calcule et crée le dossier de sortie.
+static int prepare_output(const ProcessorConfig *cfg, Job *job) {
     char index_name[NAME_MAX + 8];
-    snprintf(index_name, sizeof(index_name), "%s.m3u8", name);
-    if (join_path(output_subdir, sizeof(output_subdir), cfg->output_dir, name) != 0 ||
-        join_path(index_file, sizeof(index_file), output_subdir, index_name) != 0) {
-        processor_log(cfg, 1, "Chemin de sortie trop long pour %s", filename);
-        move_to_dir(cfg, processing_file, cfg->error_dir);
+    snprintf(index_name, sizeof(index_name), "%s.m3u8", job->name);
+    if (join_path(job->output_subdir, sizeof(job->output_subdir), cfg->output_dir, job->name) != 0 ||
+        join_path(job->index_file, sizeof(job->index_file), job->output_subdir, index_name) != 0) {
+        processor_log(cfg, 1, "Chemin de sortie trop long pour %s", job->filename);
         return -1;
     }
-
-    if (processor_mkdir_p(output_subdir) != 0) {
-        processor_log(cfg, 1, "Impossible de créer %s : %s", output_subdir, strerror(errno));
-        move_to_dir(cfg, processing_file, cfg->error_dir);
+    if (processor_mkdir_p(job->output_subdir) != 0) {
+        processor_log(cfg, 1, "Impossible de créer %s : %s", job->output_subdir, strerror(errno));
         return -1;
     }
+    return 0;
+}
 
+// Étape 3b : lance la segmentation. Retourne RUN_OK en cas de succès.
+static RunStatus segment(const ProcessorConfig *cfg, const Job *job, const char *ext, char *detail, size_t size) {
     char duration[16], max_segments[16];
     snprintf(duration, sizeof(duration), "%d", cfg->segment_duration);
     snprintf(max_segments, sizeof(max_segments), "%d", cfg->max_segments);
-    const char *ext = cfg->extension ? cfg->extension : ".ts";
 
-    char *argv[] = { (char *)cfg->segmenter_path, processing_file, output_subdir, index_file,
-                     "segment", (char *)ext, duration, max_segments, NULL };
+    char *argv[] = { (char *)cfg->segmenter_path, (char *)job->processing_file, (char *)job->output_subdir,
+                     (char *)job->index_file, "segment", (char *)ext, duration, max_segments, NULL };
 
     processor_log(cfg, 0, "Lancement de la segmentation...");
     processor_log(cfg, 0, "Commande: %s \"%s\" \"%s\" \"%s\" \"segment\" \"%s\" \"%s\" \"%s\"",
-         cfg->segmenter_path, processing_file, output_subdir, index_file, ext, duration, max_segments);
+         cfg->segmenter_path, job->processing_file, job->output_subdir, job->index_file, ext, duration, max_segments);
 
-    char detail[256] = "";
-    RunStatus st = run_segmenter(cfg, argv, detail, sizeof(detail));
-    long long t_done = now_ms();
-    result->segment_ms = (int)(t_done - t_stable);
+    return run_segmenter(cfg, argv, detail, size);
+}
 
-    if (st != RUN_OK) {
-        processor_log(cfg, 1, "Échec de la segmentation: %s (%s)", filename, detail);
-        move_to_dir(cfg, processing_file, cfg->error_dir);
-        return -1;
-    }
-
-    // 4. succès
-    processor_log(cfg, 0, "Segmentation réussie: %s", filename);
-    move_to_dir(cfg, processing_file, cfg->done_dir);
-
+// info.txt à côté des segments (facultatif : un échec est ignoré).
+static void write_info_file(const ProcessorConfig *cfg, const Job *job) {
     char info_path[PATH_MAX];
-    FILE *info = NULL;
-    if (join_path(info_path, sizeof(info_path), output_subdir, "info.txt") == 0) info = fopen(info_path, "w");
-    if (info) {
-        char stamp[32];
-        time_t t = time(NULL);
-        struct tm tm;
-        localtime_r(&t, &tm);
-        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
-        fprintf(info, "Fichier source: %s\nDate de traitement: %s\nDurée segments: %ds\nIndex: %s.m3u8\n",
-                filename, stamp, cfg->segment_duration, name);
-        fclose(info);
-    }
+    if (join_path(info_path, sizeof(info_path), job->output_subdir, "info.txt") != 0) return;
+    FILE *info = fopen(info_path, "w");
+    if (!info) return;
 
-    result->segments = count_segments(output_subdir, ext);
-    processor_log(cfg, 0, "Fichiers générés dans: %s", output_subdir);
+    char stamp[32];
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
+    fprintf(info, "Fichier source: %s\nDate de traitement: %s\nDurée segments: %ds\nIndex: %s.m3u8\n",
+            job->filename, stamp, cfg->segment_duration, job->name);
+    fclose(info);
+}
+
+static void log_success(const ProcessorConfig *cfg, const Job *job, const char *ext, ProcessResult *result) {
+    write_info_file(cfg, job);
+    result->segments = count_segments(job->output_subdir, ext);
+    processor_log(cfg, 0, "Fichiers générés dans: %s", job->output_subdir);
     processor_log(cfg, 0, "Nombre de segments: %d", result->segments);
 
     double mb = (double)result->bytes / 1048576.0;
     double sec = (result->segment_ms > 0 ? result->segment_ms : 1) / 1000.0;
     processor_log(cfg, 0, "Perf: %s | taille=%.0f Mo | stabilité=%d ms | segmentation=%d ms | débit=%.1f Mo/s | segments=%d",
-         filename, mb, result->stability_ms, result->segment_ms, mb / sec, result->segments);
+         job->filename, mb, result->stability_ms, result->segment_ms, mb / sec, result->segments);
+}
+
+int processor_process(const ProcessorConfig *cfg, const char *input_path, ProcessResult *result) {
+    ProcessResult local = {0};
+    if (!result) result = &local;
+    memset(result, 0, sizeof(*result));
+
+    Job job;
+    job.filename = base_name(input_path);
+    strip_mp4(job.filename, job.name, sizeof(job.name));
+
+    processor_log(cfg, 0, "=========================================");
+    processor_log(cfg, 0, "Traitement: %s", job.filename);
+    processor_log(cfg, 0, "=========================================");
+
+    if (stage_input(cfg, &job, input_path) != 0) return -1;
+
+    result->bytes = file_size(job.processing_file);
+    long long t_start = now_ms();
+
+    if (check_stability(cfg, &job, result) != 0 || prepare_output(cfg, &job) != 0) {
+        move_to_dir(cfg, job.processing_file, cfg->error_dir);
+        return -1;
+    }
+    long long t_stable = now_ms();
+    result->stability_ms = (int)(t_stable - t_start);
+
+    const char *ext = cfg->extension ? cfg->extension : ".ts";
+    char detail[256] = "";
+    RunStatus st = segment(cfg, &job, ext, detail, sizeof(detail));
+    result->segment_ms = (int)(now_ms() - t_stable);
+
+    if (st != RUN_OK) {
+        processor_log(cfg, 1, "Échec de la segmentation: %s (%s)", job.filename, detail);
+        move_to_dir(cfg, job.processing_file, cfg->error_dir);
+        return -1;
+    }
+
+    processor_log(cfg, 0, "Segmentation réussie: %s", job.filename);
+    move_to_dir(cfg, job.processing_file, cfg->done_dir);
+    log_success(cfg, &job, ext, result);
     return 0;
 }
